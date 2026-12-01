@@ -1,0 +1,162 @@
+From e76374ebb3cd35b898cb8d37d29bb643e96b0e7f Mon Sep 17 00:00:00 2001
+From: Platform Q AI <noreply@platformq.ai>
+Date: Tue, 1 Dec 2026 20:16:37 +0000
+Subject: [PATCH 08/10] perf(ink2,fabric): 2x/2x balanced bidirectional TP=4
+ ring relay (1.5x ring BW), 90KB SMEM attn_res_fast for D=8..9, skip redundant
+ split-K for tiles>=192
+
+---
+ engine/comms/fabric.cpp          | 61 +++++++++++++++++++-------------
+ engine/kernels/ink2_norm_res.cuh |  8 ++---
+ engine/kernels/ink2_router.cuh   |  2 +-
+ 3 files changed, 41 insertions(+), 30 deletions(-)
+
+diff --git a/engine/comms/fabric.cpp b/engine/comms/fabric.cpp
+index f7b1535..eaaa652 100644
+--- a/engine/comms/fabric.cpp
++++ b/engine/comms/fabric.cpp
+@@ -548,7 +548,18 @@ void Fabric::init(const FabricConfig& cfg) {
+     g_live_ring.fetch_add(1);
+     const int me = cfg.rank;
+     I.ring = true; I.nxt = (me + 1) % nr; I.prv = (me + nr - 1) % nr; I.dia = nr == 4 ? (me + 2) % nr : -1;
+-    I.ring_rail[I.nxt] = 0; I.ring_rail[I.prv] = 1; if (I.dia >= 0) I.ring_rail[I.dia] = 2;
++    // TP=4 balanced bidirectional ring relay: even ranks relay CW (through nxt, Port 0->1), odd ranks relay CCW (through prv, Port 1->0).
++    // Balances all 8 directed ring links from 3x/1x to exact 2x/2x (1.5x ring fabric bandwidth, zero precision change).
++    const bool ccw = (nr == 4 && (me & 1) != 0);
++    const int or_peer = ccw ? I.prv : I.nxt;
++    const int or_rail = ccw ? 3 : 2;
++    const int ri_peer = ccw ? I.prv : I.nxt;
++    const int ri_rail = ccw ? 3 : 2;
++    const int fwd_peer = ccw ? I.nxt : I.prv;
++    const int fwd_rail = ccw ? 2 : 3;
++    const int fin_peer = ccw ? I.nxt : I.prv;
++    const int fin_rail = ccw ? 2 : 3;
++    I.ring_rail[I.nxt] = 0; I.ring_rail[I.prv] = 1; if (I.dia >= 0) I.ring_rail[I.dia] = or_rail;
+     // TP=3: both directs sit on one PCIe root (one x4 link carries both peers' traffic). With stripe_min set, a second
+     // QP per neighbour on the same port's device on the other root carries half of each large write (rail2_of).
+     bool rstripe = nr == 3 && cfg.stripe_min > 0 && !I.var && !I.bulk;
+@@ -563,7 +574,7 @@ void Fabric::init(const FabricConfig& cfg) {
+           fprintf(stderr, "[fabric r%d port %d] ring stripe off: %s has no IPv4 RoCE v2 GID\n", me, cfg.port, dn[k].c_str());
+           rstripe = false;
+         }
+-    I.nrails = nr == 4 ? 3 : rstripe ? 4 : 2;           // the rails whose CQs the proxy polls
++    I.nrails = nr == 4 || rstripe ? 4 : 2;              // the rails whose CQs the proxy polls
+     const int map[4] = {2, 0, 3, 1};                    // ring_devs order -> rails index
+     const int nopen = nr == 4 || rstripe ? 4 : 2;
+     for (int k = 0; k < 4; k++) {
+@@ -622,39 +633,39 @@ void Fabric::init(const FabricConfig& cfg) {
+     RelayCtx& X = I.relay;
+     if (I.dia >= 0) {
+       CUCHECK(cudaHostAlloc((void**)&X.ring, kRelayRing, cudaHostAllocPortable));
+-      ibv_mr* rin = ibv_reg_mr(I.rails[3].pd, X.ring, kRelayRing, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE); FCHECK(rin);
+-      ibv_mr* rout = ibv_reg_mr(I.rails[2].pd, X.ring, kRelayRing, IBV_ACCESS_LOCAL_WRITE); FCHECK(rout);
++      ibv_mr* rin = ibv_reg_mr(I.rails[ri_rail].pd, X.ring, kRelayRing, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE); FCHECK(rin);
++      ibv_mr* rout = ibv_reg_mr(I.rails[fwd_rail].pd, X.ring, kRelayRing, IBV_ACCESS_LOCAL_WRITE); FCHECK(rout);
+       X.ring_lkey = rout->lkey;
+       CUCHECK(cudaHostAlloc((void**)&I.credit, 64, cudaHostAllocPortable)); memset(I.credit, 0, 64);
+-      ibv_mr* cmr = ibv_reg_mr(I.rails[2].pd, I.credit, 64, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE); FCHECK(cmr);
++      ibv_mr* cmr = ibv_reg_mr(I.rails[or_rail].pd, I.credit, 64, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE); FCHECK(cmr);
+       CUCHECK(cudaHostAlloc((void**)&X.rbuf, (size_t)kRelayRecv * kRelayBuf, cudaHostAllocPortable));
+-      ibv_mr* rmr = ibv_reg_mr(I.rails[3].pd, X.rbuf, (size_t)kRelayRecv * kRelayBuf, IBV_ACCESS_LOCAL_WRITE); FCHECK(rmr);
++      ibv_mr* rmr = ibv_reg_mr(I.rails[ri_rail].pd, X.rbuf, (size_t)kRelayRecv * kRelayBuf, IBV_ACCESS_LOCAL_WRITE); FCHECK(rmr);
+       X.rbuf_lkey = rmr->lkey;
+-      X.ri_cq = ibv_create_cq(I.rails[3].ctx, kRelayRecv + (int)kRelayCredit, nullptr, nullptr, 0); FCHECK(X.ri_cq);
+-      X.fwd_cq = ibv_create_cq(I.rails[2].ctx, 4096, nullptr, nullptr, 0); FCHECK(X.fwd_cq);
+-      qor = mkqp(I.rails[2], nullptr, 4096, 1, 2, 128, nullptr);
++      X.ri_cq = ibv_create_cq(I.rails[ri_rail].ctx, kRelayRecv + (int)kRelayCredit, nullptr, nullptr, 0); FCHECK(X.ri_cq);
++      X.fwd_cq = ibv_create_cq(I.rails[fwd_rail].ctx, 4096, nullptr, nullptr, 0); FCHECK(X.fwd_cq);
++      qor = mkqp(I.rails[or_rail], nullptr, 4096, 1, 2, 128, nullptr);
+       ibv_qp_cap credit_cap{};
+-      qri = mkqp(I.rails[3], X.ri_cq, (int)kRelayCredit, kRelayRecv, 1, 64, &credit_cap); // its sends are the credits
++      qri = mkqp(I.rails[ri_rail], X.ri_cq, (int)kRelayCredit, kRelayRecv, 1, 64, &credit_cap); // its sends are the credits
+       X.credit_sq_capacity = credit_cap.max_send_wr;
+       // A provider may grant more than it was asked for, but the CQ only reserves kRelayCredit beyond the receives.
+       X.credits.capacity = std::min<unsigned>(kRelayCredit, X.credit_sq_capacity);
+       FCHECK(X.credits.capacity > 0);
+       { ibv_qp_init_attr ia{}; ia.send_cq = X.fwd_cq; ia.recv_cq = X.fwd_cq; ia.qp_type = IBV_QPT_RC;
+         ia.cap.max_send_wr = 2048; ia.cap.max_recv_wr = 1; ia.cap.max_send_sge = 1; ia.cap.max_recv_sge = 1; ia.cap.max_inline_data = 64;
+-        qfwd = ibv_create_qp(I.rails[2].pd, &ia); FCHECK(qfwd);
++        qfwd = ibv_create_qp(I.rails[fwd_rail].pd, &ia); FCHECK(qfwd);
+         ibv_qp_attr at{}; at.qp_state = IBV_QPS_INIT; at.port_num = 1; at.qp_access_flags = IBV_ACCESS_REMOTE_WRITE;
+         FCHECK(ibv_modify_qp(qfwd, &at, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0); }
+-      qfin = mkqp(I.rails[3], nullptr, 1, 1, 1, 0, nullptr);
++      qfin = mkqp(I.rails[fin_rail], nullptr, 1, 1, 1, 0, nullptr);
+       for (int i = 0; i < kRelayRecv; i++) {
+         ibv_sge rs{(uint64_t)(X.rbuf + (size_t)i * kRelayBuf), kRelayBuf, X.rbuf_lkey};
+         ibv_recv_wr rw{}, *bad = nullptr; rw.wr_id = (uint64_t)i; rw.sg_list = &rs; rw.num_sge = 1;
+         FCHECK(ibv_post_recv(qri, &rw, &bad) == 0);
+       }
+-      mi.orq = info(qor, I.rails[2], cmr->rkey, (uint64_t)I.credit, 3);
+-      mi.ri = info(qri, I.rails[3], rin->rkey, (uint64_t)X.ring, 4);
+-      mi.fwd = info(qfwd, I.rails[2], 0, 0, 5);
+-      mi.fin = info(qfin, I.rails[3], I.rails[3].mr->rkey, recv, 6);
+-      fprintf(stderr, "[fabric r%d] ring: diagonal %d through %d, relay ring %llu MB\n", me, I.dia, I.nxt, (unsigned long long)(kRelayRing >> 20));
++      mi.orq = info(qor, I.rails[or_rail], cmr->rkey, (uint64_t)I.credit, 3);
++      mi.ri = info(qri, I.rails[ri_rail], rin->rkey, (uint64_t)X.ring, 4);
++      mi.fwd = info(qfwd, I.rails[fwd_rail], 0, 0, 5);
++      mi.fin = info(qfin, I.rails[fin_rail], I.rails[fin_rail].mr->rkey, recv, 6);
++      fprintf(stderr, "[fabric r%d] ring: diagonal %d through %d (%s), relay ring %llu MB\n", me, I.dia, or_peer, ccw ? "CCW" : "CW", (unsigned long long)(kRelayRing >> 20));
+     }
+     auto all = allgather(me, nr, cfg.ips[0], cfg.port, &mi, sizeof mi);
+     const RingInfo* A = (const RingInfo*)all.data();
+@@ -677,15 +688,15 @@ void Fabric::init(const FabricConfig& cfg) {
+               cfg.stripe_min, I.rails[0].di.dev.c_str(), I.rails[2].di.dev.c_str(), I.rails[1].di.dev.c_str(), I.rails[3].di.dev.c_str());
+     }
+     if (I.dia >= 0) {
+-      connect(qor, I.rails[2], mi.orq, A[I.nxt].ri); I.qp[I.dia] = qor; I.peer[I.dia] = A[I.nxt].ri;
+-      connect(qri, I.rails[3], mi.ri, A[I.prv].orq);
+-      connect(qfwd, I.rails[2], mi.fwd, A[I.nxt].fin);
+-      connect(qfin, I.rails[3], mi.fin, A[I.prv].fwd);
+-      X.ri = qri; X.fwd = qfwd; X.fin_addr = A[I.nxt].fin.addr; X.fin_rkey = A[I.nxt].fin.rkey;
+-      X.cred_addr = A[I.prv].orq.addr; X.cred_rkey = A[I.prv].orq.rkey;
+-      I.ring_addr = A[I.nxt].ri.addr; I.ring_rkey = A[I.nxt].ri.rkey;
++      connect(qor, I.rails[or_rail], mi.orq, A[or_peer].ri); I.qp[I.dia] = qor; I.peer[I.dia] = A[or_peer].ri;
++      connect(qri, I.rails[ri_rail], mi.ri, A[ri_peer].orq);
++      connect(qfwd, I.rails[fwd_rail], mi.fwd, A[fwd_peer].fin);
++      connect(qfin, I.rails[fin_rail], mi.fin, A[fin_peer].fwd);
++      X.ri = qri; X.fwd = qfwd; X.fin_addr = A[fwd_peer].fin.addr; X.fin_rkey = A[fwd_peer].fin.rkey;
++      X.cred_addr = A[ri_peer].orq.addr; X.cred_rkey = A[ri_peer].orq.rkey;
++      I.ring_addr = A[or_peer].ri.addr; I.ring_rkey = A[or_peer].ri.rkey;
+       X.err = I.err = dev_.error; X.rank = me;
+-      X.ri_dev = I.rails[3].di.dev;
++      X.ri_dev = I.rails[ri_rail].di.dev;
+       std::lock_guard<std::mutex> lk(g_relay_mu);
+       const int k = g_nrelay.load(); FCHECK(k < 32);
+       g_relay[k] = &X; g_nrelay.store(k + 1, std::memory_order_release);
+diff --git a/engine/kernels/ink2_norm_res.cuh b/engine/kernels/ink2_norm_res.cuh
+index 9d12760..a8396a7 100644
+--- a/engine/kernels/ink2_norm_res.cuh
++++ b/engine/kernels/ink2_norm_res.cuh
+@@ -738,12 +738,12 @@ inline void attn_res(const AttnResArgs& a, int M, cudaStream_t st)
+     if (a.D < 1 || a.D > MAX_DEPTH || a.Q < 1 || a.Q > MAX_Q || M < 1) throw std::runtime_error("ink2::attn_res: D, Q or M");
+     const bool fast_res = fast_res_enabled();
+     const size_t smem = static_cast<size_t>(a.D > a.Q ? a.D : a.Q) * a.H * sizeof(uint16_t);
+-    if (fast_res && (a.H & 7) == 0 && smem <= 65536)
++    if (fast_res && (a.H & 7) == 0 && smem <= 90112)
+     {
+         static const bool attr_ok = []() {
+-            cudaFuncSetAttribute(k_ink2_attn_res_fast<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+-            cudaFuncSetAttribute(k_ink2_attn_res_fast<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+-            cudaFuncSetAttribute(k_ink2_attn_res_fast<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
++            cudaFuncSetAttribute(k_ink2_attn_res_fast<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 90112);
++            cudaFuncSetAttribute(k_ink2_attn_res_fast<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 90112);
++            cudaFuncSetAttribute(k_ink2_attn_res_fast<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, 90112);
+             return true;
+         }();
+         (void)attr_ok;
+diff --git a/engine/kernels/ink2_router.cuh b/engine/kernels/ink2_router.cuh
+index fceed6f..763f1c0 100644
+--- a/engine/kernels/ink2_router.cuh
++++ b/engine/kernels/ink2_router.cuh
+@@ -297,7 +297,7 @@ inline int pick_splitk(int total_tiles, int K, int M, size_t total_n)
+ {
+     if (!splitk_enabled() || M > 64 || (K % 64) != 0) return 1;
+     const int K64 = K >> 6;
+-    if (K64 < 4 || total_tiles >= 512 || total_tiles < 1) return 1;
++    if (K64 < 4 || total_tiles >= 192 || total_tiles < 1) return 1;
+     constexpr int TARGET_WARPS = 576;
+     int sk = (TARGET_WARPS + total_tiles - 1) / total_tiles;
+     const int max_sk_k = K64 >> 1;
+-- 
+2.55.0
+

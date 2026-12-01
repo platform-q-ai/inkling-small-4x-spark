@@ -1,0 +1,1583 @@
+From 46a1fe9e87e13e933ee50ac4aa207407895823f3 Mon Sep 17 00:00:00 2001
+From: Platform Q AI <noreply@platformq.ai>
+Date: Tue, 1 Dec 2026 21:43:04 +0000
+Subject: [PATCH 09/10] perf(ink2): TP=4 CUDA graphs (device d_step + parity
+ cache), TP=4 device greedy trunk argmax, fused router Split-K reduce-pick,
+ opt-in Q4_0 MTP drafter
+
+---
+ engine/kernels/ink2_fabric.cuh |  88 ++++++-
+ engine/kernels/ink2_head.cuh   |  49 ++++
+ engine/kernels/ink2_mtp.cuh    | 467 ++++++++++++++++++++++++++++++++-
+ engine/kernels/ink2_router.cuh | 110 +++++++-
+ engine/runtime/ink2_m4.cu      |  47 +++-
+ engine/runtime/ink2_step.cuh   | 309 ++++++++++++++++++----
+ 6 files changed, 997 insertions(+), 73 deletions(-)
+
+diff --git a/engine/kernels/ink2_fabric.cuh b/engine/kernels/ink2_fabric.cuh
+index 0ba25cc..4bbe97f 100644
+--- a/engine/kernels/ink2_fabric.cuh
++++ b/engine/kernels/ink2_fabric.cuh
+@@ -51,23 +51,25 @@ struct ArWait
+     g6::FabricDev f;
+     size_t bytes;
+     unsigned long long seq;
++    const unsigned long long* d_step;   // optional device step counter for CUDA Graph capture (coll_seq(*d_step, c, ncoll))
+     unsigned code;   // INK2_ERR_AR | c << 8
+     int par, c;
+ };
+ __global__ void k_ink2_ar_ring_wait(ArWait a)
+ {
++    const unsigned long long seq = a.d_step ? g6::coll_seq(*a.d_step, a.c, a.f.ncoll) : a.seq;
+     const int p = threadIdx.x;
+     if (p == 0)
+     {
+         __threadfence_system();
+-        ar_st_release_sys(a.f.doorbell + a.c, a.seq);
++        ar_st_release_sys(a.f.doorbell + a.c, seq);
+     }
+     if (p < a.f.nr && p != a.f.rank)
+     {
+         const unsigned long long* tail = reinterpret_cast<const unsigned long long*>(a.f.recv + g6::fab_recv_off(a.f, a.par, a.c, p) + a.bytes);
+         const long long t0 = clock64();
+         unsigned it = 0;
+-        while (ar_ld_acquire_sys(tail) != a.seq)
++        while (ar_ld_acquire_sys(tail) != seq)
+         {
+             if ((++it & 1023u) == 0 && (*reinterpret_cast<volatile unsigned*>(a.f.error) != 0 || clock64() - t0 > INK2_SPIN_TIMEOUT_CYC))
+             {
+@@ -80,7 +82,8 @@ __global__ void k_ink2_ar_ring_wait(ArWait a)
+ 
+ // Collective c of fabric step `step`: parts [nr][bytes] on the device with this rank's share at index f.rank; when
+ // the launches have run, every rank's share is in place. bytes is a multiple of 16. No synchronisation.
+-inline void ar_exchange(const g6::FabricDev& f, unsigned long long step, int c, char* parts, size_t bytes, cudaStream_t st)
++inline void ar_exchange(const g6::FabricDev& f, unsigned long long step, int c, char* parts, size_t bytes, cudaStream_t st,
++                        const unsigned long long* d_step = nullptr)
+ {
+     if (bytes == 0 || bytes % 16 || f.nr > INK2_AR_MAX_RANKS || c < 0 || c >= f.ncoll) throw std::runtime_error("ink2::ar_exchange: bytes, ranks or collective");
+     const int par = static_cast<int>(step & 1);
+@@ -88,7 +91,7 @@ inline void ar_exchange(const g6::FabricDev& f, unsigned long long step, int c,
+     const unsigned grid = static_cast<unsigned>((n16 + 255) / 256);
+     k_ink2_ar_copy<<<grid, 256, 0, st>>>(reinterpret_cast<const uint4*>(parts + static_cast<size_t>(f.rank) * bytes),
+                                          reinterpret_cast<uint4*>(f.send + g6::fab_send_off(f, par, c)), n16);
+-    ArWait a{f, bytes, g6::coll_seq(step, c, f.ncoll), INK2_ERR_AR | (static_cast<unsigned>(c) << 8), par, c};
++    ArWait a{f, bytes, g6::coll_seq(step, c, f.ncoll), d_step, INK2_ERR_AR | (static_cast<unsigned>(c) << 8), par, c};
+     k_ink2_ar_ring_wait<<<1, 32, 0, st>>>(a);
+     for (int p = 0; p < f.nr; ++p)
+         if (p != f.rank)
+@@ -132,7 +135,8 @@ __global__ void __launch_bounds__(256) k_ink2_ar_sum_bf16(ArSumArgs a)
+ }
+ 
+ // Fused collective exchange + rank-order FP32 sum directly to BF16 output: skips 3 peer copy launches + sum_ranks roundtrip.
+-inline void ar_exchange_sum_bf16(const g6::FabricDev& f, unsigned long long step, int c, const float* local_src, size_t n_elems, uint16_t* out_bf16, cudaStream_t st)
++inline void ar_exchange_sum_bf16(const g6::FabricDev& f, unsigned long long step, int c, const float* local_src, size_t n_elems, uint16_t* out_bf16, cudaStream_t st,
++                                 const unsigned long long* d_step = nullptr)
+ {
+     const size_t bytes = n_elems * 4;
+     if (bytes == 0 || bytes % 16 || f.nr > INK2_AR_MAX_RANKS || c < 0 || c >= f.ncoll)
+@@ -142,7 +146,7 @@ inline void ar_exchange_sum_bf16(const g6::FabricDev& f, unsigned long long step
+     const unsigned grid = static_cast<unsigned>((n16 + 255) / 256);
+     k_ink2_ar_copy<<<grid, 256, 0, st>>>(reinterpret_cast<const uint4*>(local_src),
+                                          reinterpret_cast<uint4*>(f.send + g6::fab_send_off(f, par, c)), n16);
+-    ArWait w{f, bytes, g6::coll_seq(step, c, f.ncoll), INK2_ERR_AR | (static_cast<unsigned>(c) << 8), par, c};
++    ArWait w{f, bytes, g6::coll_seq(step, c, f.ncoll), d_step, INK2_ERR_AR | (static_cast<unsigned>(c) << 8), par, c};
+     k_ink2_ar_ring_wait<<<1, 32, 0, st>>>(w);
+     ArSumArgs sa{};
+     sa.nr = f.nr;
+@@ -157,7 +161,8 @@ inline void ar_exchange_sum_bf16(const g6::FabricDev& f, unsigned long long step
+ 
+ // Zero-copy direct-to-f.send exchange + rank-order FP32 sum -> BF16: caller already wrote its local FP32 partial
+ // directly into f.send + fab_send_off(f, step & 1, c), eliminating k_ink2_ar_copy completely (100% bit-exact).
+-inline void ar_exchange_sum_bf16_direct(const g6::FabricDev& f, unsigned long long step, int c, size_t n_elems, uint16_t* out_bf16, cudaStream_t st)
++inline void ar_exchange_sum_bf16_direct(const g6::FabricDev& f, unsigned long long step, int c, size_t n_elems, uint16_t* out_bf16, cudaStream_t st,
++                                        const unsigned long long* d_step = nullptr)
+ {
+     const size_t bytes = n_elems * 4;
+     if (bytes == 0 || bytes % 16 || f.nr > INK2_AR_MAX_RANKS || c < 0 || c >= f.ncoll)
+@@ -165,7 +170,7 @@ inline void ar_exchange_sum_bf16_direct(const g6::FabricDev& f, unsigned long lo
+     const int par = static_cast<int>(step & 1);
+     const size_t n16 = bytes / 16;
+     const unsigned grid = static_cast<unsigned>((n16 + 255) / 256);
+-    ArWait w{f, bytes, g6::coll_seq(step, c, f.ncoll), INK2_ERR_AR | (static_cast<unsigned>(c) << 8), par, c};
++    ArWait w{f, bytes, g6::coll_seq(step, c, f.ncoll), d_step, INK2_ERR_AR | (static_cast<unsigned>(c) << 8), par, c};
+     k_ink2_ar_ring_wait<<<1, 32, 0, st>>>(w);
+     ArSumArgs sa{};
+     sa.nr = f.nr;
+@@ -232,7 +237,8 @@ __global__ void __launch_bounds__(256) k_ink2_ag_gather_bf16(AgGatherArgs a)
+     if (dst_i < a.total_n8) a.out[dst_i] = __ldcv(a.src[p] + i);
+ }
+ 
+-inline void ar_rs_ag_bf16_direct(const g6::FabricDev& f, unsigned long long step, int c_rs, int c_ag, int M, int H, uint16_t* out_bf16, cudaStream_t st)
++inline void ar_rs_ag_bf16_direct(const g6::FabricDev& f, unsigned long long step, int c_rs, int c_ag, int M, int H, uint16_t* out_bf16, cudaStream_t st,
++                                 const unsigned long long* d_step = nullptr)
+ {
+     if (M < 1 || (H & 7) != 0 || f.nr < 2 || f.nr > INK2_AR_MAX_RANKS || c_rs < 0 || c_rs >= f.ncoll || c_ag < 0 || c_ag >= f.ncoll)
+         throw std::runtime_error("ink2::ar_rs_ag_bf16_direct: invalid shape or collective");
+@@ -243,7 +249,7 @@ inline void ar_rs_ag_bf16_direct(const g6::FabricDev& f, unsigned long long step
+     const size_t ss = q_n4 * 16u;
+     const size_t ag_bytes = q_n8 * 16u;
+ 
+-    ArWait w_rs{f, ss, g6::coll_seq(step, c_rs, f.ncoll), INK2_ERR_AR | (static_cast<unsigned>(c_rs) << 8), par, c_rs};
++    ArWait w_rs{f, ss, g6::coll_seq(step, c_rs, f.ncoll), d_step, INK2_ERR_AR | (static_cast<unsigned>(c_rs) << 8), par, c_rs};
+     k_ink2_ar_ring_wait<<<1, 32, 0, st>>>(w_rs);
+ 
+     RsReduceArgs ra{};
+@@ -260,7 +266,7 @@ inline void ar_rs_ag_bf16_direct(const g6::FabricDev& f, unsigned long long step
+     ra.out_ag = reinterpret_cast<uint2*>(f.send + g6::fab_send_off(f, par, c_ag));
+     k_ink2_rs_reduce_bf16<<<static_cast<unsigned>((q_n4 + 255) / 256), 256, 0, st>>>(ra);
+ 
+-    ArWait w_ag{f, ag_bytes, g6::coll_seq(step, c_ag, f.ncoll), INK2_ERR_AR | (static_cast<unsigned>(c_ag) << 8), par, c_ag};
++    ArWait w_ag{f, ag_bytes, g6::coll_seq(step, c_ag, f.ncoll), d_step, INK2_ERR_AR | (static_cast<unsigned>(c_ag) << 8), par, c_ag};
+     k_ink2_ar_ring_wait<<<1, 32, 0, st>>>(w_ag);
+ 
+     AgGatherArgs ga{};
+@@ -274,7 +280,7 @@ inline void ar_rs_ag_bf16_direct(const g6::FabricDev& f, unsigned long long step
+     k_ink2_ag_gather_bf16<<<dim3(static_cast<unsigned>((q_n8 + 255) / 256), static_cast<unsigned>(f.nr - 1)), 256, 0, st>>>(ga);
+ }
+ 
+-// 8-byte (val, global_id) pair for device-side TP>1 greedy MTP argmax exchange over fabric (zero host sync!).
++// 8-byte (val, global_id) pair for device-side TP>1 greedy MTP/trunk argmax exchange over fabric (zero host sync!).
+ struct alignas(8) MtpArgPair
+ {
+     float val;
+@@ -316,13 +322,14 @@ __global__ void __launch_bounds__(32) k_ink2_mtp_argmax_reduce_tp(MtpArgTpArgs a
+     a.draft_out[s * a.K + a.step_k] = bi;
+ }
+ 
+-inline void ar_mtp_argmax_tp(const g6::FabricDev& f, unsigned long long step, int c, int S, int K, int step_k, int* m_prev, int* draft_out, cudaStream_t st)
++inline void ar_mtp_argmax_tp(const g6::FabricDev& f, unsigned long long step, int c, int S, int K, int step_k, int* m_prev, int* draft_out, cudaStream_t st,
++                             const unsigned long long* d_step = nullptr)
+ {
+     const size_t bytes = ((static_cast<size_t>(S) * sizeof(MtpArgPair) + 15u) / 16u) * 16u;
+     if (S < 1 || f.nr > INK2_AR_MAX_RANKS || c < 0 || c >= f.ncoll)
+         throw std::runtime_error("ink2::ar_mtp_argmax_tp: S, ranks or collective");
+     const int par = static_cast<int>(step & 1);
+-    ArWait w{f, bytes, g6::coll_seq(step, c, f.ncoll), INK2_ERR_AR | (static_cast<unsigned>(c) << 8), par, c};
++    ArWait w{f, bytes, g6::coll_seq(step, c, f.ncoll), d_step, INK2_ERR_AR | (static_cast<unsigned>(c) << 8), par, c};
+     k_ink2_ar_ring_wait<<<1, 32, 0, st>>>(w);
+     MtpArgTpArgs ta{};
+     ta.nr = f.nr;
+@@ -337,4 +344,57 @@ inline void ar_mtp_argmax_tp(const g6::FabricDev& f, unsigned long long step, in
+         ta.src[p] = (p == f.rank) ? own_send : reinterpret_cast<const MtpArgPair*>(f.recv + g6::fab_recv_off(f, par, c, p));
+     k_ink2_mtp_argmax_reduce_tp<<<(S + 31) / 32, 32, 0, st>>>(ta);
+ }
++
++// Device-side TP > 1 greedy trunk argmax reduction across ranks (100% bit-exact with head_pack + head_merge!).
++struct TrunkArgTpArgs
++{
++    const MtpArgPair* src[INK2_AR_MAX_RANKS];
++    int nr, rank, M;
++    int* out_tok;
++};
++
++__global__ void __launch_bounds__(32) k_ink2_trunk_argmax_reduce_tp(TrunkArgTpArgs a)
++{
++    const int m = static_cast<int>(blockIdx.x) * 32 + threadIdx.x;
++    if (m >= a.M) return;
++    float bv = -INFINITY;
++    int bi = -1;
++    #pragma unroll
++    for (int r = 0; r < INK2_AR_MAX_RANKS; ++r)
++    {
++        if (r >= a.nr) break;
++        const uint2 raw = (r == a.rank)
++            ? *reinterpret_cast<const uint2*>(a.src[r] + m)
++            : __ldcv(reinterpret_cast<const uint2*>(a.src[r] + m));
++        const float v = __uint_as_float(raw.x);
++        const int id = static_cast<int>(raw.y);
++        if (id >= 0 && (bi < 0 || v > bv || (v == bv && id < bi)))
++        {
++            bv = v;
++            bi = id;
++        }
++    }
++    if (bi < 0) bi = 0;
++    a.out_tok[m] = bi;
++}
++
++inline void ar_trunk_argmax_tp(const g6::FabricDev& f, unsigned long long step, int c, int M, int* out_tok, cudaStream_t st,
++                               const unsigned long long* d_step = nullptr)
++{
++    const size_t bytes = ((static_cast<size_t>(M) * sizeof(MtpArgPair) + 15u) / 16u) * 16u;
++    if (M < 1 || f.nr > INK2_AR_MAX_RANKS || c < 0 || c >= f.ncoll)
++        throw std::runtime_error("ink2::ar_trunk_argmax_tp: M, ranks or collective");
++    const int par = static_cast<int>(step & 1);
++    ArWait w{f, bytes, g6::coll_seq(step, c, f.ncoll), d_step, INK2_ERR_AR | (static_cast<unsigned>(c) << 8), par, c};
++    k_ink2_ar_ring_wait<<<1, 32, 0, st>>>(w);
++    TrunkArgTpArgs ta{};
++    ta.nr = f.nr;
++    ta.rank = f.rank;
++    ta.M = M;
++    ta.out_tok = out_tok;
++    const MtpArgPair* own_send = reinterpret_cast<const MtpArgPair*>(f.send + g6::fab_send_off(f, par, c));
++    for (int p = 0; p < f.nr; ++p)
++        ta.src[p] = (p == f.rank) ? own_send : reinterpret_cast<const MtpArgPair*>(f.recv + g6::fab_recv_off(f, par, c, p));
++    k_ink2_trunk_argmax_reduce_tp<<<(M + 31) / 32, 32, 0, st>>>(ta);
++}
+ }   // namespace ink2
+diff --git a/engine/kernels/ink2_head.cuh b/engine/kernels/ink2_head.cuh
+index 9fbcf34..cb70e3d 100644
+--- a/engine/kernels/ink2_head.cuh
++++ b/engine/kernels/ink2_head.cuh
+@@ -439,4 +439,53 @@ inline void head_argmax_dev(const float* lg, int rows, int vr, int v0, float* pa
+     k_ink2_head_argmax_part<<<dim3(HEAD_ARGMAX_NG, rows), 256, 0, st>>>(lg, vr, v0, part_val, part_id);
+     k_ink2_head_argmax_reduce<<<rows, 64, 0, st>>>(part_val, part_id, HEAD_ARGMAX_NG, out, rb);
+ }
++
++// TP > 1 device-side greedy trunk argmax: reduces HEAD_ARGMAX_NG partials into 8-byte (val, global_id) pairs in out_pairs (e.g. fabric send_slot).
++__global__ void __launch_bounds__(64) k_ink2_head_argmax_reduce_pair(
++    const float* __restrict__ part_val, const int* __restrict__ part_id,
++    int ng, uint2* __restrict__ out_pairs)
++{
++    __shared__ float sv[2];
++    __shared__ int si[2];
++    const int m = blockIdx.x;
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const size_t base = static_cast<size_t>(m) * ng;
++    float bv = (tid < ng) ? part_val[base + tid] : -INFINITY;
++    int bi = (tid < ng) ? part_id[base + tid] : -1;
++    #pragma unroll
++    for (int off = 16; off > 0; off >>= 1)
++    {
++        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
++        const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
++        if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi)))
++        {
++            bv = ov;
++            bi = oi;
++        }
++    }
++    if (lane == 0)
++    {
++        sv[warp] = bv;
++        si[warp] = bi;
++    }
++    __syncthreads();
++    if (tid == 0)
++    {
++        float mv = sv[0];
++        int mi = si[0];
++        if (si[1] >= 0 && (mi < 0 || sv[1] > mv || (sv[1] == mv && si[1] < mi)))
++        {
++            mv = sv[1];
++            mi = si[1];
++        }
++        out_pairs[m] = make_uint2(__float_as_uint(mv), static_cast<unsigned>(mi));
++    }
++}
++
++inline void head_argmax_pair_dev(const float* lg, int rows, int vr, int v0, float* part_val, int* part_id, void* out_pairs, cudaStream_t st)
++{
++    if (rows <= 0) return;
++    k_ink2_head_argmax_part<<<dim3(HEAD_ARGMAX_NG, rows), 256, 0, st>>>(lg, vr, v0, part_val, part_id);
++    k_ink2_head_argmax_reduce_pair<<<rows, 64, 0, st>>>(part_val, part_id, HEAD_ARGMAX_NG, reinterpret_cast<uint2*>(out_pairs));
++}
+ }   // namespace ink2
+diff --git a/engine/kernels/ink2_mtp.cuh b/engine/kernels/ink2_mtp.cuh
+index 2714a27..37b6a8e 100644
+--- a/engine/kernels/ink2_mtp.cuh
++++ b/engine/kernels/ink2_mtp.cuh
+@@ -29,6 +29,7 @@ INK2_HD int mtp_lo(bool global, int window, int nctx) { return global || nctx <
+ INK2_HD int mtp_splits(bool global, int window, int nctx, int B) { return (nctx - mtp_lo(global, window, nctx) + B + ATTN_SPAN - 1) / ATTN_SPAN; }
+ 
+ #ifdef __CUDACC__
++#include <cuda_fp16.h>
+ // ---------------------------------------------------------------------------------------------- taps
+ // CTA = output row b. Tap t of its source row r (rows == nullptr: r = b, else rows[b]) is taps + r * row_stride +
+ // t * tap_stride, H cells. alpha [ntaps], w [H]; out [rows][H].
+@@ -1073,13 +1074,461 @@ __global__ void __launch_bounds__(128) k_ink2_mtp_fold_argmax_r256_i8(
+     }
+ }
+ 
++// ---------------------------------------------------------------------------------------------- Drafter-only SoA Q4_0 GEMV + R=256 Fold Argmax
++// 100% lossless on model output: used exclusively inside the MTP drafter while the exact native trunk verifies every token.
++struct MtpQ4Act
++{
++    int8_t* q = nullptr;     // [max_M * max_K]
++    float* sc = nullptr;     // [max_M * (max_K / 32)]
++    int* isum = nullptr;     // [max_M * (max_K / 16)] pre-scaled by 8
++};
++
++struct GemmTargetQ4
++{
++    const uint8_t* qs;
++    const __half* sc;
++    uint16_t* y;
++    int N;
++    int row0;
++};
++
++struct GemmMultiQ4Args
++{
++    GemmTargetQ4 t[3];
++    int nt;
++    int total_rows;
++};
++
++__device__ __forceinline__ float mtp_q4_warp_sum(float v)
++{
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++    return v;
++}
++
++// Boot quantization: BF16 [rows, cols] -> SoA Q4_0 qs[rows, cols/2] + sc[rows, cols/32].
++__global__ void __launch_bounds__(256) k_ink2_bf16_to_q4_soa(
++    const uint16_t* __restrict__ src,
++    uint8_t* __restrict__ dst_qs,
++    __half* __restrict__ dst_sc,
++    size_t total_blocks)
++{
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const size_t blk = static_cast<size_t>(blockIdx.x) * 8 + warp;
++    if (blk >= total_blocks) return;
++
++    const float v = bf(src[blk * 32 + lane]);
++    float amax = fabsf(v);
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++    const float d = (amax > 1e-12f) ? (amax / 7.5f) : 0.0f;
++    const __half dh = __float2half_rn(d);
++    const float df = __half2float(dh);
++    const float id = (df > 0.0f) ? (1.0f / df) : 0.0f;
++    const int q = (df > 0.0f) ? max(0, min(15, __float2int_rn(v * id + 8.0f))) : 8;
++
++    const int q_hi = __shfl_down_sync(0xffffffffu, q, 16);
++    if (lane < 16) dst_qs[blk * 16 + lane] = static_cast<uint8_t>((q & 15) | ((q_hi & 15) << 4));
++    if (lane == 0) dst_sc[blk] = dh;
++}
++
++// Quantize BF16 activation A[M, K] (K % 32 == 0) -> Q8_1 (q, sc, isum*8).
++__global__ void __launch_bounds__(256) k_ink2_mtp_quant_q8_bf16(
++    const uint16_t* __restrict__ A,
++    int8_t* __restrict__ q_out,
++    float* __restrict__ sc_out,
++    int* __restrict__ sum_out,
++    int M, int K)
++{
++    const int nb_row = K >> 5;
++    const int total = M * nb_row;
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int blk = blockIdx.x * 8 + warp;
++    if (blk >= total) return;
++
++    const float v = bf(A[static_cast<size_t>(blk) * 32 + lane]);
++    float amax = fabsf(v);
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++    const float sc = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
++    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
++    const int qi = (sc > 0.0f) ? max(-127, min(127, __float2int_rn(v * inv))) : 0;
++    q_out[static_cast<size_t>(blk) * 32 + lane] = static_cast<int8_t>(qi);
++
++    int hs = qi;
++    #pragma unroll
++    for (int o = 8; o > 0; o >>= 1) hs += __shfl_xor_sync(0xffffffffu, hs, o);
++    if (lane == 0)
++    {
++        sc_out[blk] = sc;
++        sum_out[static_cast<size_t>(blk) * 2] = hs << 3;
++    }
++    else if (lane == 16)
++    {
++        sum_out[static_cast<size_t>(blk) * 2 + 1] = hs << 3;
++    }
++}
++
++inline void mtp_quant_q8_bf16(const uint16_t* A, const MtpQ4Act& qa, int M, int K, cudaStream_t st)
++{
++    const int total = M * (K >> 5);
++    k_ink2_mtp_quant_q8_bf16<<<(total + 7) / 8, 256, 0, st>>>(A, qa.q, qa.sc, qa.isum, M, K);
++}
++
++// Fast Q8_1 x Q4_0 __dp4a GEMV (1 warp/output row, 4 warps/CTA, coalesced uint4 streaming loads).
++template <int MAX_M, bool EXACT_M, typename OutT>
++__global__ void __launch_bounds__(128) k_ink2_mtp_q4_gemv(
++    const int8_t* __restrict__ Aq,
++    const float* __restrict__ Asc,
++    const int* __restrict__ Asum,
++    const uint8_t* __restrict__ Wqs,
++    const __half* __restrict__ Wsc,
++    OutT* __restrict__ C,
++    int M, int O, int K)
++{
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int o = blockIdx.x * 4 + warp;
++    if (o >= O) return;
++
++    const int nb = K >> 5;
++    const int bi0 = lane >> 1;
++    const int hi = lane & 1;
++    const int shift = hi << 2;
++    const uint4* qrow = reinterpret_cast<const uint4*>(Wqs + static_cast<size_t>(o) * (K >> 1));
++    const __half* srow = Wsc + static_cast<size_t>(o) * nb;
++
++    float acc[MAX_M];
++    #pragma unroll
++    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
++
++    const size_t a_stride_i4 = static_cast<size_t>(K) >> 4;
++    const size_t sum_stride = static_cast<size_t>(nb) << 1;
++
++    for (int b = bi0; b < nb; b += 16)
++    {
++        const uint4 qv = __ldcs(qrow + b);
++        const float d = __half2float(__ldcs(srow + b));
++        const int w0 = static_cast<int>((qv.x >> shift) & 0x0F0F0F0Fu);
++        const int w1 = static_cast<int>((qv.y >> shift) & 0x0F0F0F0Fu);
++        const int w2 = static_cast<int>((qv.z >> shift) & 0x0F0F0F0Fu);
++        const int w3 = static_cast<int>((qv.w >> shift) & 0x0F0F0F0Fu);
++        const int hidx = (b << 1) | hi;
++
++        #pragma unroll
++        for (int m = 0; m < MAX_M; ++m)
++        {
++            if (EXACT_M || m < M)
++            {
++                const int4 a = __ldg(reinterpret_cast<const int4*>(Aq) + static_cast<size_t>(m) * a_stride_i4 + hidx);
++                int dot = 0;
++                dot = __dp4a(w0, a.x, dot);
++                dot = __dp4a(w1, a.y, dot);
++                dot = __dp4a(w2, a.z, dot);
++                dot = __dp4a(w3, a.w, dot);
++                const float val = static_cast<float>(dot - __ldg(Asum + static_cast<size_t>(m) * sum_stride + hidx));
++                acc[m] = fmaf(val, d * __ldg(Asc + static_cast<size_t>(m) * nb + b), acc[m]);
++            }
++        }
++    }
++    #pragma unroll
++    for (int m = 0; m < MAX_M; ++m)
++    {
++        if (EXACT_M || m < M)
++        {
++            const float tot = mtp_q4_warp_sum(acc[m]);
++            if (lane == 0)
++            {
++                if constexpr (sizeof(OutT) == 4) C[static_cast<size_t>(m) * O + o] = tot;
++                else C[static_cast<size_t>(m) * O + o] = bf16(tot);
++            }
++        }
++    }
++}
++
++// Fused multi-target Q8_1 x Q4_0 __dp4a GEMV (shares Q8_1 activation across Q+K+V, Gate+Up, or Kc+Vc in 1 launch).
++template <int MAX_M, bool EXACT_M>
++__global__ void __launch_bounds__(128) k_ink2_mtp_q4_gemv_multi(
++    const int8_t* __restrict__ Aq,
++    const float* __restrict__ Asc,
++    const int* __restrict__ Asum,
++    GemmMultiQ4Args a,
++    int M, int K)
++{
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int gr = blockIdx.x * 4 + warp;
++    if (gr >= a.total_rows) return;
++    int ti = 0;
++    if (a.nt > 1 && gr >= a.t[1].row0) ti = 1;
++    if (a.nt > 2 && gr >= a.t[2].row0) ti = 2;
++    const GemmTargetQ4& tg = a.t[ti];
++    const int o = gr - tg.row0;
++    if (o >= tg.N) return;
++
++    const int nb = K >> 5;
++    const int bi0 = lane >> 1;
++    const int hi = lane & 1;
++    const int shift = hi << 2;
++    const uint4* qrow = reinterpret_cast<const uint4*>(tg.qs + static_cast<size_t>(o) * (K >> 1));
++    const __half* srow = tg.sc + static_cast<size_t>(o) * nb;
++
++    float acc[MAX_M];
++    #pragma unroll
++    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
++
++    const size_t a_stride_i4 = static_cast<size_t>(K) >> 4;
++    const size_t sum_stride = static_cast<size_t>(nb) << 1;
++
++    for (int b = bi0; b < nb; b += 16)
++    {
++        const uint4 qv = __ldcs(qrow + b);
++        const float d = __half2float(__ldcs(srow + b));
++        const int w0 = static_cast<int>((qv.x >> shift) & 0x0F0F0F0Fu);
++        const int w1 = static_cast<int>((qv.y >> shift) & 0x0F0F0F0Fu);
++        const int w2 = static_cast<int>((qv.z >> shift) & 0x0F0F0F0Fu);
++        const int w3 = static_cast<int>((qv.w >> shift) & 0x0F0F0F0Fu);
++        const int hidx = (b << 1) | hi;
++
++        #pragma unroll
++        for (int m = 0; m < MAX_M; ++m)
++        {
++            if (EXACT_M || m < M)
++            {
++                const int4 av = __ldg(reinterpret_cast<const int4*>(Aq) + static_cast<size_t>(m) * a_stride_i4 + hidx);
++                int dot = 0;
++                dot = __dp4a(w0, av.x, dot);
++                dot = __dp4a(w1, av.y, dot);
++                dot = __dp4a(w2, av.z, dot);
++                dot = __dp4a(w3, av.w, dot);
++                const float val = static_cast<float>(dot - __ldg(Asum + static_cast<size_t>(m) * sum_stride + hidx));
++                acc[m] = fmaf(val, d * __ldg(Asc + static_cast<size_t>(m) * nb + b), acc[m]);
++            }
++        }
++    }
++    #pragma unroll
++    for (int m = 0; m < MAX_M; ++m)
++    {
++        if (EXACT_M || m < M)
++        {
++            const float tot = mtp_q4_warp_sum(acc[m]);
++            if (lane == 0) tg.y[static_cast<size_t>(m) * tg.N + o] = bf16(tot);
++        }
++    }
++}
++
++template <typename OutT>
++inline void mtp_q4_gemv_impl(const uint16_t* x, const MtpQ4Act& qa, const uint8_t* w_qs, const __half* w_sc,
++                             int M, int K, int N, OutT* y, cudaStream_t st)
++{
++    mtp_quant_q8_bf16(x, qa, M, K, st);
++    const unsigned g = static_cast<unsigned>((N + 3) / 4);
++    const int nb = K >> 5;
++    int off = 0;
++    while (off < M)
++    {
++        const int rem = M - off;
++        const int8_t* aq = qa.q + static_cast<size_t>(off) * K;
++        const float* asc = qa.sc + static_cast<size_t>(off) * nb;
++        const int* asum = qa.isum + static_cast<size_t>(off) * (nb << 1);
++        OutT* cd = y + static_cast<size_t>(off) * N;
++        if (rem >= 16) { k_ink2_mtp_q4_gemv<16, true, OutT><<<g, 128, 0, st>>>(aq, asc, asum, w_qs, w_sc, cd, 16, N, K); off += 16; }
++        else if (rem == 8) { k_ink2_mtp_q4_gemv<8, true, OutT><<<g, 128, 0, st>>>(aq, asc, asum, w_qs, w_sc, cd, 8, N, K); off += 8; }
++        else if (rem == 7) { k_ink2_mtp_q4_gemv<7, true, OutT><<<g, 128, 0, st>>>(aq, asc, asum, w_qs, w_sc, cd, 7, N, K); off += 7; }
++        else if (rem == 1) { k_ink2_mtp_q4_gemv<1, true, OutT><<<g, 128, 0, st>>>(aq, asc, asum, w_qs, w_sc, cd, 1, N, K); off += 1; }
++        else if (rem <= 4) { k_ink2_mtp_q4_gemv<4, false, OutT><<<g, 128, 0, st>>>(aq, asc, asum, w_qs, w_sc, cd, rem, N, K); off += rem; }
++        else if (rem <= 8) { k_ink2_mtp_q4_gemv<8, false, OutT><<<g, 128, 0, st>>>(aq, asc, asum, w_qs, w_sc, cd, rem, N, K); off += rem; }
++        else { k_ink2_mtp_q4_gemv<16, false, OutT><<<g, 128, 0, st>>>(aq, asc, asum, w_qs, w_sc, cd, rem, N, K); off += rem; }
++    }
++}
++
++inline void gemm_bf16_q4(const uint16_t* x, const MtpQ4Act& qa, const uint8_t* w_qs, const __half* w_sc,
++                         int M, int K, int N, uint16_t* y, cudaStream_t st)
++{
++    mtp_q4_gemv_impl<uint16_t>(x, qa, w_qs, w_sc, M, K, N, y, st);
++}
++
++inline void gemm_f32_q4(const uint16_t* x, const MtpQ4Act& qa, const uint8_t* w_qs, const __half* w_sc,
++                        int M, int K, int N, float* y, cudaStream_t st)
++{
++    mtp_q4_gemv_impl<float>(x, qa, w_qs, w_sc, M, K, N, y, st);
++}
++
++inline void gemm_multi_bf16_q4(const uint16_t* x, const MtpQ4Act& qa, const GemmTargetQ4* targets, int nt,
++                               int M, int K, cudaStream_t st)
++{
++    mtp_quant_q8_bf16(x, qa, M, K, st);
++    GemmMultiQ4Args a{};
++    a.nt = nt;
++    int cur = 0;
++    for (int i = 0; i < nt; ++i)
++    {
++        a.t[i] = targets[i];
++        a.t[i].row0 = cur;
++        cur += targets[i].N;
++    }
++    a.total_rows = cur;
++    const unsigned g = static_cast<unsigned>((cur + 3) / 4);
++    const int nb = K >> 5;
++    int off = 0;
++    while (off < M)
++    {
++        const int rem = M - off;
++        const int8_t* aq = qa.q + static_cast<size_t>(off) * K;
++        const float* asc = qa.sc + static_cast<size_t>(off) * nb;
++        const int* asum = qa.isum + static_cast<size_t>(off) * (nb << 1);
++        GemmMultiQ4Args ao = a;
++        for (int i = 0; i < nt; ++i) ao.t[i].y = a.t[i].y + static_cast<size_t>(off) * a.t[i].N;
++        if (rem >= 16) { k_ink2_mtp_q4_gemv_multi<16, true><<<g, 128, 0, st>>>(aq, asc, asum, ao, 16, K); off += 16; }
++        else if (rem == 8) { k_ink2_mtp_q4_gemv_multi<8, true><<<g, 128, 0, st>>>(aq, asc, asum, ao, 8, K); off += 8; }
++        else if (rem == 7) { k_ink2_mtp_q4_gemv_multi<7, true><<<g, 128, 0, st>>>(aq, asc, asum, ao, 7, K); off += 7; }
++        else if (rem == 1) { k_ink2_mtp_q4_gemv_multi<1, true><<<g, 128, 0, st>>>(aq, asc, asum, ao, 1, K); off += 1; }
++        else if (rem <= 4) { k_ink2_mtp_q4_gemv_multi<4, false><<<g, 128, 0, st>>>(aq, asc, asum, ao, rem, K); off += rem; }
++        else if (rem <= 8) { k_ink2_mtp_q4_gemv_multi<8, false><<<g, 128, 0, st>>>(aq, asc, asum, ao, rem, K); off += rem; }
++        else { k_ink2_mtp_q4_gemv_multi<16, false><<<g, 128, 0, st>>>(aq, asc, asum, ao, rem, K); off += rem; }
++    }
++}
++
++// Fast R==256 Q4_0 half-warp (8 rows/CTA) batched MTP fold argmax (128B+16B/row, __dp4a, skips monotonic softcap30).
++template <int MAX_S>
++__global__ void __launch_bounds__(128) k_ink2_mtp_fold_argmax_r256_q4(
++    const uint16_t* __restrict__ latent,
++    const uint8_t* __restrict__ fold_qs,
++    const __half* __restrict__ fold_sc,
++    const uint16_t* __restrict__ fold_b,
++    const uint16_t* __restrict__ base,
++    float* __restrict__ part_val,
++    int* __restrict__ part_id,
++    int S, int K, int step, int vr, int valid, int v0 = 0)
++{
++    __shared__ alignas(16) int8_t s_lq[MAX_S][256];
++    __shared__ float s_lsc[MAX_S][8];
++    __shared__ int s_lsum[MAX_S][16];
++    __shared__ float s_val[8][MAX_S];
++    __shared__ int s_id[8][MAX_S];
++    const int s0 = blockIdx.y * MAX_S;
++    const int ns = min(MAX_S, S - s0);
++    if (ns <= 0) return;
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    for (int blk = warp; blk < ns * 8; blk += 4)
++    {
++        const int si = blk >> 3, b = blk & 7;
++        const float v = bf(latent[static_cast<size_t>(s0 + si) * 256 + b * 32 + lane]);
++        float amax = fabsf(v);
++        #pragma unroll
++        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++        const float sc = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
++        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
++        const int qi = (sc > 0.0f) ? max(-127, min(127, __float2int_rn(v * inv))) : 0;
++        s_lq[si][b * 32 + lane] = static_cast<int8_t>(qi);
++        int hs = qi;
++        #pragma unroll
++        for (int o = 8; o > 0; o >>= 1) hs += __shfl_xor_sync(0xffffffffu, hs, o);
++        if (lane == 0)
++        {
++            s_lsc[si][b] = sc;
++            s_lsum[si][b * 2] = hs << 3;
++        }
++        else if (lane == 16)
++        {
++            s_lsum[si][b * 2 + 1] = hs << 3;
++        }
++    }
++    __syncthreads();
++
++    const int hwid = tid >> 4, hlane = tid & 15;
++    const int b = hlane >> 1, hi = hlane & 1, shift = hi << 2;
++    const int vlim = max(0, min(vr, valid - v0));
++    float best_v = -INFINITY;
++    int best_id = -1;
++    const uint16_t* my_base = (hlane < ns) ? (base + (static_cast<size_t>(s0 + hlane) * K + step) * vr) : nullptr;
++
++    for (int v = blockIdx.x * 8 + hwid; v < vlim; v += gridDim.x * 8)
++    {
++        const uint4 qv = __ldcs(reinterpret_cast<const uint4*>(fold_qs + static_cast<size_t>(v) * 128) + b);
++        const float d = __half2float(__ldcs(fold_sc + static_cast<size_t>(v) * 8 + b));
++        const int w0 = static_cast<int>((qv.x >> shift) & 0x0F0F0F0Fu);
++        const int w1 = static_cast<int>((qv.y >> shift) & 0x0F0F0F0Fu);
++        const int w2 = static_cast<int>((qv.z >> shift) & 0x0F0F0F0Fu);
++        const int w3 = static_cast<int>((qv.w >> shift) & 0x0F0F0F0Fu);
++        float acc[MAX_S];
++        #pragma unroll
++        for (int si = 0; si < MAX_S; ++si)
++        {
++            if (si < ns)
++            {
++                const int4 av = reinterpret_cast<const int4*>(s_lq[si])[hlane];
++                int dot = 0;
++                dot = __dp4a(w0, av.x, dot);
++                dot = __dp4a(w1, av.y, dot);
++                dot = __dp4a(w2, av.z, dot);
++                dot = __dp4a(w3, av.w, dot);
++                float a = static_cast<float>(dot - s_lsum[si][hlane]) * (d * s_lsc[si][b]);
++                #pragma unroll
++                for (int off = 8; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off, 16);
++                acc[si] = a;
++            }
++            else acc[si] = 0.0f;
++        }
++        if (hlane < ns)
++        {
++            float my_acc = 0.0f;
++            #pragma unroll
++            for (int si = 0; si < MAX_S; ++si)
++                if (hlane == si) my_acc = acc[si];
++            const float bias = rbf(add_rn(bf(__ldg(fold_b + v)), my_acc));
++            const float z = rbf(add_rn(bf(__ldg(my_base + v)), bias));
++            const int gid = v0 + v;
++            if (best_id < 0 || z > best_v || (z == best_v && gid < best_id))
++            {
++                best_v = z;
++                best_id = gid;
++            }
++        }
++    }
++    if (hlane < ns)
++    {
++        s_val[hwid][hlane] = best_v;
++        s_id[hwid][hlane] = best_id;
++    }
++    __syncthreads();
++    if (tid < ns)
++    {
++        float mv = s_val[0][tid];
++        int mi = s_id[0][tid];
++        for (int hw = 1; hw < 8; ++hw)
++        {
++            if (s_id[hw][tid] >= 0 && (mi < 0 || s_val[hw][tid] > mv || (s_val[hw][tid] == mv && s_id[hw][tid] < mi)))
++            {
++                mv = s_val[hw][tid];
++                mi = s_id[hw][tid];
++            }
++        }
++        const size_t o = static_cast<size_t>(s0 + tid) * gridDim.x + blockIdx.x;
++        part_val[o] = mv;
++        part_id[o] = mi;
++    }
++}
++
+ inline void mtp_fold_argmax_launch(
+     const uint16_t* latent, const uint16_t* fold_w, const int8_t* fold_w_i8, const float* fold_scale,
+     const uint16_t* fold_b, const uint16_t* base,
+     float* part_val, int* part_id, int* m_prev, int* draft_out,
+-    int NG, int S, int K, int step, int R, int vr, int valid, cudaStream_t st)
++    int NG, int S, int K, int step, int R, int vr, int valid, cudaStream_t st,
++    const uint8_t* fold_qs = nullptr, const __half* fold_q4sc = nullptr)
+ {
+-    if (fold_w_i8 != nullptr && fold_scale != nullptr)
++    if (fold_qs != nullptr && fold_q4sc != nullptr && R == 256)
++    {
++        if (S == 1)
++            k_ink2_mtp_fold_argmax_r256_q4<1><<<dim3(NG, 1), 128, 0, st>>>(latent, fold_qs, fold_q4sc, fold_b, base, part_val, part_id, S, K, step, vr, valid);
++        else if (S <= 4)
++            k_ink2_mtp_fold_argmax_r256_q4<4><<<dim3(NG, 1), 128, 0, st>>>(latent, fold_qs, fold_q4sc, fold_b, base, part_val, part_id, S, K, step, vr, valid);
++        else
++            k_ink2_mtp_fold_argmax_r256_q4<8><<<dim3(NG, (S + 7) / 8), 128, 0, st>>>(latent, fold_qs, fold_q4sc, fold_b, base, part_val, part_id, S, K, step, vr, valid);
++    }
++    else if (fold_w_i8 != nullptr && fold_scale != nullptr)
+     {
+         if (R == 256 && ((reinterpret_cast<uintptr_t>(fold_w_i8) & 15u) == 0))
+         {
+@@ -1114,9 +1563,19 @@ inline void mtp_fold_argmax_pair_launch(
+     const uint16_t* latent, const uint16_t* fold_w, const int8_t* fold_w_i8, const float* fold_scale,
+     const uint16_t* fold_b, const uint16_t* base,
+     float* part_val, int* part_id, void* out_pairs,
+-    int NG, int S, int K, int step, int R, int vr, int valid, int v0, cudaStream_t st)
++    int NG, int S, int K, int step, int R, int vr, int valid, int v0, cudaStream_t st,
++    const uint8_t* fold_qs = nullptr, const __half* fold_q4sc = nullptr)
+ {
+-    if (fold_w_i8 != nullptr && fold_scale != nullptr)
++    if (fold_qs != nullptr && fold_q4sc != nullptr && R == 256)
++    {
++        if (S == 1)
++            k_ink2_mtp_fold_argmax_r256_q4<1><<<dim3(NG, 1), 128, 0, st>>>(latent, fold_qs, fold_q4sc, fold_b, base, part_val, part_id, S, K, step, vr, valid, v0);
++        else if (S <= 4)
++            k_ink2_mtp_fold_argmax_r256_q4<4><<<dim3(NG, 1), 128, 0, st>>>(latent, fold_qs, fold_q4sc, fold_b, base, part_val, part_id, S, K, step, vr, valid, v0);
++        else
++            k_ink2_mtp_fold_argmax_r256_q4<8><<<dim3(NG, (S + 7) / 8), 128, 0, st>>>(latent, fold_qs, fold_q4sc, fold_b, base, part_val, part_id, S, K, step, vr, valid, v0);
++    }
++    else if (fold_w_i8 != nullptr && fold_scale != nullptr)
+     {
+         if (R == 256 && ((reinterpret_cast<uintptr_t>(fold_w_i8) & 15u) == 0))
+         {
+diff --git a/engine/kernels/ink2_router.cuh b/engine/kernels/ink2_router.cuh
+index 763f1c0..dbe34f9 100644
+--- a/engine/kernels/ink2_router.cuh
++++ b/engine/kernels/ink2_router.cuh
+@@ -382,6 +382,95 @@ __global__ void __launch_bounds__(256) k_logits_splitk_reduce(const float* __res
+     score[i] = sigmoid(s);
+ }
+ 
++// Fused Split-K router reduction + sigmoid + warp-parallel top-TK pick (100% bit-exact with k_logits_splitk_reduce + k_pick_warp).
++// Eliminates intermediate score[M][NE] DRAM roundtrip and 48 launches per decode step!
++template <int MAX_PER_LANE>
++__global__ void __launch_bounds__(32) k_logits_splitk_reduce_pick_warp(
++    const float* __restrict__ partial, const float* __restrict__ bias,
++    int M, int NE, int TK, int SK, float route_scale,
++    int* __restrict__ idx, float* __restrict__ wt)
++{
++    const int lane = threadIdx.x & 31;
++    const int m = blockIdx.x;
++    if (m >= M) return;
++    const size_t mn = static_cast<size_t>(M) * NE;
++    const size_t row_off = static_cast<size_t>(m) * NE;
++    float sc[MAX_PER_LANE], ky[MAX_PER_LANE];
++    unsigned used = 0u;
++    const int n_per_lane = (NE + 31) >> 5;
++    #pragma unroll
++    for (int i = 0; i < MAX_PER_LANE; ++i)
++    {
++        const int e = lane + i * 32;
++        if (i < n_per_lane && e < NE)
++        {
++            const size_t idx0 = row_off + static_cast<size_t>(e);
++            float acc = partial[idx0];
++            for (int k = 1; k < SK; ++k) acc += partial[static_cast<size_t>(k) * mn + idx0];
++            const float s = sigmoid(acc);
++            sc[i] = s;
++            ky[i] = s + bias[e];
++        }
++        else
++        {
++            sc[i] = 0.0f;
++            ky[i] = -INFINITY;
++            used |= (1u << i);
++        }
++    }
++
++    int my_id = 0;
++    float my_sc = 0.0f;
++    float sum = 0.0f;
++    for (int k = 0; k < TK; ++k)
++    {
++        int be = -1;
++        float bk = -INFINITY, bs = 0.0f;
++        int bi = -1;
++        #pragma unroll
++        for (int i = 0; i < MAX_PER_LANE; ++i)
++        {
++            if (i < n_per_lane && ((used >> i) & 1u) == 0u)
++            {
++                const int e = lane + i * 32;
++                const float key = ky[i];
++                if (be < 0 || key > bk)
++                {
++                    be = e;
++                    bk = key;
++                    bs = sc[i];
++                    bi = i;
++                }
++            }
++        }
++        #pragma unroll
++        for (int off = 16; off > 0; off >>= 1)
++        {
++            const int oe = __shfl_xor_sync(0xffffffffu, be, off);
++            const float ok = __shfl_xor_sync(0xffffffffu, bk, off);
++            const float os = __shfl_xor_sync(0xffffffffu, bs, off);
++            if (oe >= 0 && (be < 0 || ok > bk || (ok == bk && oe < be)))
++            {
++                be = oe;
++                bk = ok;
++                bs = os;
++            }
++        }
++        if (bi >= 0 && (lane + bi * 32) == be) used |= (1u << bi);
++        if (lane == k)
++        {
++            my_id = be;
++            my_sc = bs;
++        }
++        sum += bs;
++    }
++    if (lane < TK)
++    {
++        idx[m * TK + lane] = my_id;
++        wt[m * TK + lane] = route_scale * my_sc / (sum + 1e-20f);
++    }
++}
++
+ // A thread per token (fallback for NE > 256).
+ __global__ void __launch_bounds__(128) k_pick(const float* score, const float* bias, int M, int NE, int TK, float route_scale, int* idx, float* wt)
+ {
+@@ -840,6 +929,7 @@ inline void route(const uint16_t* x, const uint16_t* gate_w, const float* bias,
+                     k_sigmoid_inplace<<<(mn + 255) / 256, 256, 0, st>>>(score, mn);
+                     used_hook = true;
+                 }
++        bool fused_pick = false;
+         if (!used_hook)
+         {
+         const unsigned gx1 = static_cast<unsigned>(NE / 16);
+@@ -854,8 +944,21 @@ inline void route(const uint16_t* x, const uint16_t* gate_w, const float* bias,
+                 else if (M <= 16) k_logits_c128_splitk<2><<<dim3(gx1, 1, static_cast<unsigned>(sk)), 32, 0, st>>>(x, gate_w, M, H, NE, sk, pbuf);
+                 else if (M <= 32) k_logits_c128_splitk<4><<<dim3(gx1, 1, static_cast<unsigned>(sk)), 32, 0, st>>>(x, gate_w, M, H, NE, sk, pbuf);
+                 else k_logits_c128_splitk<8><<<dim3(gx1, 1, static_cast<unsigned>(sk)), 32, 0, st>>>(x, gate_w, M, H, NE, sk, pbuf);
+-                const int mn = M * NE;
+-                k_logits_splitk_reduce<<<(mn + 255) / 256, 256, 0, st>>>(pbuf, score, mn, sk);
++                if (M <= 16 && NE <= 256)
++                {
++                    k_logits_splitk_reduce_pick_warp<8><<<M, 32, 0, st>>>(pbuf, bias, M, NE, TK, sk, route_scale, idx, wt);
++                    fused_pick = true;
++                }
++                else if (M <= 16 && NE <= 512)
++                {
++                    k_logits_splitk_reduce_pick_warp<16><<<M, 32, 0, st>>>(pbuf, bias, M, NE, TK, sk, route_scale, idx, wt);
++                    fused_pick = true;
++                }
++                else
++                {
++                    const int mn = M * NE;
++                    k_logits_splitk_reduce<<<(mn + 255) / 256, 256, 0, st>>>(pbuf, score, mn, sk);
++                }
+             }
+             else if (M <= 64) k_logits_c128<1, 1><<<dim3(gx1, (M + 7) / 8), 32, 0, st>>>(x, gate_w, M, H, NE, score);
+             else k_logits_c128<4, 1><<<dim3(gx1, (M + 31) / 32), 32, 0, st>>>(x, gate_w, M, H, NE, score);
+@@ -866,6 +969,8 @@ inline void route(const uint16_t* x, const uint16_t* gate_w, const float* bias,
+             else k_logits<4, 1><<<dim3(gx1, (M + 31) / 32), 32, 0, st>>>(x, gate_w, M, H, NE, score);
+         }
+         }
++        if (!fused_pick)
++        {
+         if (NE <= 256)
+         {
+             if (M <= 16) k_pick_warp<1, 8><<<M, 32, 0, st>>>(score, bias, M, NE, TK, route_scale, idx, wt);
+@@ -877,6 +982,7 @@ inline void route(const uint16_t* x, const uint16_t* gate_w, const float* bias,
+             else k_pick_warp<4, 16><<<(M + 3) / 4, 128, 0, st>>>(score, bias, M, NE, TK, route_scale, idx, wt);
+         }
+         else k_pick<<<(M + 127) / 128, 128, 0, st>>>(score, bias, M, NE, TK, route_scale, idx, wt);
++        }
+         plan(p, idx, wt, M, NE, TK, st);
+         return;
+     }
+diff --git a/engine/runtime/ink2_m4.cu b/engine/runtime/ink2_m4.cu
+index 39416c7..6162faf 100644
+--- a/engine/runtime/ink2_m4.cu
++++ b/engine/runtime/ink2_m4.cu
+@@ -74,11 +74,31 @@ struct Wire
+     // GR8_INK2_FAST_ALLREDUCE: a forward or an mtp_draft is one fabric step with one doorbell word per collective
+     // (ink2_fabric.cuh). The device runs its collectives; the head's stay on the host, in order with them.
+     int cnext = 0;
++    int last_ncoll = 0;
+     int rs_ag_base = 0;
++    cudaStream_t st = nullptr;
++    unsigned long long* d_step = nullptr;
++    unsigned long long* h_step_pin = nullptr;
++    void init_fast_stream(cudaStream_t s)
++    {
++        st = s;
++        INK2RT_CK(cudaMalloc(&d_step, sizeof(unsigned long long)));
++        INK2RT_CK(cudaHostAlloc(&h_step_pin, sizeof(unsigned long long), cudaHostAllocDefault));
++    }
++    void push_step_dev()
++    {
++        if (d_step && h_step_pin)
++        {
++            *h_step_pin = step;
++            INK2RT_CK(cudaMemcpyAsync(d_step, h_step_pin, sizeof(unsigned long long), cudaMemcpyHostToDevice, st));
++        }
++    }
+     void fast_begin(const std::vector<uint32_t>& sizes)
+     {
+         fab.enqueue_step(step, sizes);
++        last_ncoll = static_cast<int>(sizes.size());
+         cnext = 0;
++        push_step_dev();
+     }
+     void fast_begin_rs(int n_layers, int M, int H, uint32_t head_wire)
+     {
+@@ -106,12 +126,14 @@ struct Wire
+         }
+         if (head_wire > 0) rs.order.push_back(nb);
+         fab.enqueue_step(step, sz, rs);
++        last_ncoll = nb + 1;
+         cnext = 0;
++        push_step_dev();
+     }
+-    void fast_dev(float* parts, size_t bytes) { ink2::ar_exchange(f, step, cnext++, reinterpret_cast<char*>(parts), bytes, 0); }
++    void fast_dev(float* parts, size_t bytes) { ink2::ar_exchange(f, step, cnext++, reinterpret_cast<char*>(parts), bytes, st, d_step); }
+     void fast_dev_sum(const float* local_src, size_t n_elems, uint16_t* out_bf16)
+     {
+-        ink2::ar_exchange_sum_bf16(f, step, cnext++, local_src, n_elems, out_bf16, 0);
++        ink2::ar_exchange_sum_bf16(f, step, cnext++, local_src, n_elems, out_bf16, st, d_step);
+     }
+     float* fast_send_slot()
+     {
+@@ -119,22 +141,27 @@ struct Wire
+     }
+     void fast_dev_sum_direct(size_t n_elems, uint16_t* out_bf16)
+     {
+-        ink2::ar_exchange_sum_bf16_direct(f, step, cnext++, n_elems, out_bf16, 0);
++        ink2::ar_exchange_sum_bf16_direct(f, step, cnext++, n_elems, out_bf16, st, d_step);
+     }
+     void fast_dev_rs_ag_direct(int M, int H, uint16_t* out_bf16)
+     {
+         const int c_rs = cnext++;
+         const int c_ag = rs_ag_base + c_rs;
+-        ink2::ar_rs_ag_bf16_direct(f, step, c_rs, c_ag, M, H, out_bf16, 0);
++        ink2::ar_rs_ag_bf16_direct(f, step, c_rs, c_ag, M, H, out_bf16, st, d_step);
+     }
+     void fast_mtp_argmax(int S, int K, int step_k, int* m_prev, int* draft_out)
+     {
+-        ink2::ar_mtp_argmax_tp(f, step, cnext++, S, K, step_k, m_prev, draft_out, 0);
++        ink2::ar_mtp_argmax_tp(f, step, cnext++, S, K, step_k, m_prev, draft_out, st, d_step);
++    }
++    void fast_trunk_argmax(int M, int* out_tok)
++    {
++        ink2::ar_trunk_argmax_tp(f, step, cnext++, M, out_tok, st, d_step);
+     }
+     void fast_host(uint8_t* parts, size_t bytes)
+     {
+-        INK2RT_CK(cudaStreamSynchronize(0));   // the device's collectives are before this one
+-        const int c = cnext++, par = static_cast<int>(step & 1);
++        INK2RT_CK(cudaStreamSynchronize(st));   // the device's collectives are before this one
++        const int c = (cnext == 0 && last_ncoll > 1) ? (last_ncoll - 1) : cnext++;
++        const int par = static_cast<int>(step & 1);
+         const size_t wire = (bytes + 7) / 8 * 8;
+         const unsigned long long seq = g6::coll_seq(step, c, f.ncoll);
+         char* dst = f.send + g6::fab_send_off(f, par, c);
+@@ -159,7 +186,7 @@ struct Wire
+     }
+     void fast_end()
+     {
+-        INK2RT_CK(cudaStreamSynchronize(0));
++        INK2RT_CK(cudaStreamSynchronize(st));
+         if (!fab.wait_proxy_idle(60.0)) die("rank " + std::to_string(rank) + ": fabric: proxy did not finish step " + std::to_string(step));
+         if (*f.error) die("rank " + std::to_string(rank) + ": fabric: step " + std::to_string(step) + " failed (error word " + std::to_string(*f.error) + ")");
+         ++step;
+@@ -371,6 +398,7 @@ int main(int argc, char** argv)
+                 use_rs_layout ? " (RS+AG flat compact)" : "", cfg.slot_bytes, cfg.stripe_min);
+         if (fast)
+         {
++            w.init_fast_stream(e.cuda_stream());
+             e.step_begin = [&w](const std::vector<uint32_t>& sizes) { w.fast_begin(sizes); };
+             if (use_rs_layout)
+             {
+@@ -383,6 +411,9 @@ int main(int argc, char** argv)
+             e.send_slot = [&w]() { return w.fast_send_slot(); };
+             e.gather_sum_direct = [&w](int, size_t n_elems, uint16_t* out_bf16) { w.fast_dev_sum_direct(n_elems, out_bf16); };
+             e.gather_mtp_argmax = [&w](int, int S, int K, int step_k, int* m_prev, int* draft_out) { w.fast_mtp_argmax(S, K, step_k, m_prev, draft_out); };
++            e.gather_trunk_argmax = [&w](int, int M, int* out_tok) { w.fast_trunk_argmax(M, out_tok); };
++            e.fab_parity = [&w]() { return static_cast<int>(w.step & 1); };
++            e.reset_coll = [&w]() { w.cnext = 0; };
+             e.gather_head = [&w](int, uint8_t* parts, size_t bytes) { w.fast_host(parts, bytes); };
+         }
+         else
+diff --git a/engine/runtime/ink2_step.cuh b/engine/runtime/ink2_step.cuh
+index a477c17..6440114 100644
+--- a/engine/runtime/ink2_step.cuh
++++ b/engine/runtime/ink2_step.cuh
+@@ -582,6 +582,8 @@ struct MtpRank
+     const uint16_t *wq = nullptr, *wk = nullptr, *wv = nullptr, *wkc = nullptr, *wvc = nullptr, *wo = nullptr, *gate = nullptr, *up = nullptr, *down = nullptr;
+     int8_t *wq_i8 = nullptr, *wk_i8 = nullptr, *wv_i8 = nullptr, *wo_i8 = nullptr, *gate_i8 = nullptr, *up_i8 = nullptr, *down_i8 = nullptr;
+     float *wq_sc = nullptr, *wk_sc = nullptr, *wv_sc = nullptr, *wo_sc = nullptr, *gate_sc = nullptr, *up_sc = nullptr, *down_sc = nullptr;
++    uint8_t *wq_q4 = nullptr, *wk_q4 = nullptr, *wv_q4 = nullptr, *wkc_q4 = nullptr, *wvc_q4 = nullptr, *wo_q4 = nullptr, *gate_q4 = nullptr, *up_q4 = nullptr, *down_q4 = nullptr;
++    __half *wq_q4sc = nullptr, *wk_q4sc = nullptr, *wv_q4sc = nullptr, *wkc_q4sc = nullptr, *wvc_q4sc = nullptr, *wo_q4sc = nullptr, *gate_q4sc = nullptr, *up_q4sc = nullptr, *down_q4sc = nullptr;
+     uint16_t* ring = nullptr;      // [slots][2][window][nk] on a local layer
+     uint16_t* pages = nullptr;     // [slots * max_pps][2][64][nk] on a global layer
+     uint16_t* staging = nullptr;   // [slots][2][64][nk] on a global layer
+@@ -598,6 +600,8 @@ struct MtpWork
+     uint16_t *fold_w = nullptr, *fold_b = nullptr;   // [vr][R], [vr]: lm_head . hidden_out
+     int8_t *lm_i8 = nullptr, *fold_w_i8 = nullptr;   // drafter-only per-row symmetric INT8 copies (2x less HBM)
+     float *lm_scale = nullptr, *fold_scale = nullptr;
++    uint8_t *lm_q4 = nullptr, *fold_w_q4 = nullptr;  // drafter-only SoA Q4_0 copies (3.56x less HBM than BF16)
++    __half *lm_q4sc = nullptr, *fold_q4sc = nullptr;
+     float *lg = nullptr, *part = nullptr;
+     size_t part_floats = 0;
+ };
+@@ -691,7 +695,11 @@ public:
+     std::function<void(int coll, size_t n_elems, uint16_t* out_bf16)> gather_sum_direct;
+     std::function<void(int coll, int M, int H, uint16_t* out_bf16)> gather_rs_ag_direct;
+     std::function<void(int coll, int S, int K, int step_k, int* m_prev, int* draft_out)> gather_mtp_argmax;
++    std::function<void(int coll, int M, int* out_tok)> gather_trunk_argmax;
++    std::function<int()> fab_parity;
++    std::function<void()> reset_coll;
+     std::function<void(int coll, uint8_t* host_parts, size_t bytes)> gather_head;
++    cudaStream_t cuda_stream() const { return stream; }
+     // Options::fast_allreduce (ink2_m4.cu sets both or neither): the collectives of one forward, or of one mtp_draft,
+     // are one fabric step. step_begin gets the bytes of its collectives in order, before the first gather; step_end
+     // runs after the last one. gather then starts the exchange on the stream and does not wait for it.
+@@ -954,12 +962,11 @@ public:
+         }
+         if (o.nloc == 1)
+         {
++            d_trunk_tok = dalloc<int>(o.max_rows);
+             INK2RT_CK(cudaHostAlloc(&h_meta_pin, sizeof(int) * static_cast<size_t>(4) * o.max_rows, cudaHostAllocDefault));
+             INK2RT_CK(cudaHostAlloc(&h_head_pin, head_bytes(std::max(o.max_rows, o.slots)), cudaHostAllocDefault));
+             INK2RT_CK(cudaHostAlloc(&h_acc_pin, static_cast<size_t>(o.max_rows), cudaHostAllocDefault));
+-        }
+-        if (o.nr == 1 && o.nloc == 1)
+-        {
++            INK2RT_CK(cudaHostAlloc(&h_trunk_tok_pin, sizeof(int) * static_cast<size_t>(o.max_rows), cudaHostAllocDefault));
+             int prio_lo = 0, prio_hi = 0;
+             INK2RT_CK(cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi));
+             INK2RT_CK(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, prio_hi));
+@@ -1124,13 +1131,37 @@ public:
+             }
+         }
+         const ink2::Rows rw{d_slot, d_pos, d_run0};
+-        const bool use_rs_ag = (T > 1 && o.nloc == 1 && M >= 128 && (c.H & 7) == 0 && step_begin_rs && send_slot && gather_rs_ag_direct);
++        const bool chunk = one_run(rh);   // a prefill chunk: the speed paths that depend on M are for these rows only
++        const bool tc = use_tc && chunk && M >= 16;
++        const bool mx8_no_blas = (T == 1 && o.nloc == 1 && samples != nullptr && !chunk && M <= 256 && knob::ink2_mx8_dense() > 0);
++        const bool want_blas = !mx8_no_blas && use_blas && M >= 32 && (chunk || M > 64);
++        bool all_greedy = (samples != nullptr);
++        for (int m = 0; m < M && all_greedy; ++m)
++            if (samples[m].inv_temp > 0.f) all_greedy = false;
++        const bool fast_greedy_head = knob::ink2_fast_greedy_head();
++        int head_mode = 0;
++        if (o.nloc == 1 && use_ghp && fast_greedy_head && !exact_head && all_greedy)
++        {
++            if (T == 1) head_mode = 1;
++            else if (M <= head_cap_rows && send_slot && gather_trunk_argmax && d_trunk_tok != nullptr && h_trunk_tok_pin != nullptr) head_mode = 2;
++        }
++        const size_t hb = head_bytes(M), rb = head_row_bytes(o.nc);
++        static const int rs_min_m = []() {
++            const char* e = std::getenv("GR8_INK2_RS_MIN_M");
++            return e ? std::atoi(e) : 128;
++        }();
++        const bool use_rs_ag = (T > 1 && o.nloc == 1 && M >= rs_min_m && (c.H & 7) == 0 && step_begin_rs && send_slot && gather_rs_ag_direct);
+         cur_rs_ag = use_rs_ag;
++        const uint32_t head_wire = samples
++            ? (head_mode == 2
++                ? static_cast<uint32_t>(((static_cast<size_t>(M) * 8u + 15u) / 16u) * 16u)
++                : static_cast<uint32_t>((hb + 7) / 8 * 8))
++            : 0u;
+         if (T > 1 && step_begin)
+         {
+             if (use_rs_ag)
+             {
+-                step_begin_rs(static_cast<int>(L.size()), M, c.H, samples ? static_cast<uint32_t>((head_bytes(M) + 7) / 8 * 8) : 0u);
++                step_begin_rs(static_cast<int>(L.size()), M, c.H, head_wire);
+             }
+             else
+             {
+@@ -1140,26 +1171,21 @@ public:
+                     sz.push_back(static_cast<uint32_t>(n * 4));
+                     sz.push_back(static_cast<uint32_t>(n * 4));
+                 }
+-                if (samples) sz.push_back(static_cast<uint32_t>((head_bytes(M) + 7) / 8 * 8));
++                if (samples) sz.push_back(head_wire);
+                 step_begin(sz);
+             }
+         }
+-        const bool chunk = one_run(rh);   // a prefill chunk: the speed paths that depend on M are for these rows only
+-        const bool tc = use_tc && chunk && M >= 16;
+-        const bool mx8_no_blas = (T == 1 && o.nloc == 1 && samples != nullptr && !chunk && M <= 256 && knob::ink2_mx8_dense() > 0);
+-        const bool want_blas = !mx8_no_blas && use_blas && M >= 32 && (chunk || M > 64);
+-        bool all_greedy = (samples != nullptr);
+-        for (int m = 0; m < M && all_greedy; ++m)
+-            if (samples[m].inv_temp > 0.f) all_greedy = false;
+-        const bool fast_greedy_head = knob::ink2_fast_greedy_head();
+-        const int head_mode = (T == 1 && o.nloc == 1 && use_ghp && fast_greedy_head && !exact_head && all_greedy) ? 1 : 0;
+-        const size_t hb = head_bytes(M), rb = head_row_bytes(o.nc);
+ 
+         const bool compact_commit = (M > keep_rows);
+         if (compact_commit && !chunk) die("step with M > keep_rows must be a single contiguous run");
+         last_compact_commit = compact_commit;
+         last_chunk = chunk;
+-        const bool graph_ok = use_graph && !prof.enabled && T == 1 && o.nloc == 1 && st != nullptr && h_head_pin != nullptr &&
++        static const bool tp_graph_on = []() {
++            const char* e = std::getenv("GR8_INK2_TP_GRAPH");
++            return e ? (std::atoi(e) != 0) : true;
++        }();
++        const bool tp_graph_ok = (T == 1) || (tp_graph_on && use_far && !use_rs_ag && fab_parity && send_slot && gather_sum_direct);
++        const bool graph_ok = use_graph && !prof.enabled && tp_graph_ok && o.nloc == 1 && st != nullptr && h_head_pin != nullptr &&
+                               samples != nullptr && !vis_rows && !compact_commit && M <= 256 && !tc && !want_blas && use_ghp;
+         const int pf_mx8_min_m = static_cast<int>(knob::ink2_pf_mx8_min_m());
+         const bool use_stream_mx8 = (T == 1 && o.nloc == 1 && mx8_moe_slots > 0 && M >= pf_mx8_min_m && first_tr3_layer >= 0 && !graph_ok);
+@@ -1573,6 +1599,16 @@ public:
+                         if (use_lm_mx8) ink2::mx8::lm_head_mx8(hf_sl, mx8_x8, lm_mx8, nm, r * vr, c.valid, logits[i], st);
+                         else ink2::lm_head(hf_sl, lm[i], nm, c.H, vr, r * vr, c.valid, logits[i], st);
+                     }
++                    if (head_mode == 2)
++                    {
++                        {
++                            ink2::ProfScope _ps(pf, ink2::PS_TRUNK_HEAD_PACK, st);
++                            ink2::head_argmax_pair_dev(logits[i], nm, vr, r * vr, h_arg_val, h_arg_id, reinterpret_cast<void*>(send_slot()), st);
++                            gather_trunk_argmax(collectives() - 1, nm, d_trunk_tok);
++                        }
++                        INK2RT_CK(cudaMemcpyAsync(h_trunk_tok_pin, d_trunk_tok, sizeof(int) * static_cast<size_t>(nm), cudaMemcpyDeviceToHost, st));
++                        continue;
++                    }
+                     if (head_mode == 1)
+                     {
+                         {
+@@ -1625,7 +1661,8 @@ public:
+             const int sm_loc = ink2::attn_splits(false, c.window, rh.max_pos, ink2::attn_effective_local_span(c.window, loc_single));
+             const int sm_glb = ink2::attn_splits(true, c.window, rh.max_pos, eff_glob_span);
+             const int loc_flag = (rh.max_pos < c.window) ? 1 : 0;
+-            const FwdGraphKey gk{M, sm_loc, sm_glb, eff_glob_span, loc_flag, head_mode, dec_grp_rows};
++            const int fab_par = (T > 1 && fab_parity) ? fab_parity() : 0;
++            const FwdGraphKey gk{M, sm_loc, sm_glb, eff_glob_span, loc_flag, head_mode, dec_grp_rows, fab_par};
+             cudaGraphExec_t exec = fwd_graphs.find_touch(gk);
+             if (!exec)
+             {
+@@ -1666,6 +1703,7 @@ public:
+                         graph_oom_warned = true;
+                         fprintf(stderr, "# ink2: CUDA graph instantiate OOM (fwd M=%d); falling back to eager step\n", M);
+                     }
++                    if (T > 1 && reset_coll) reset_coll();
+                     run_body_and_head(true);
+                 }
+                 else
+@@ -1679,7 +1717,34 @@ public:
+             {
+                 INK2RT_CK(cudaGraphLaunch(exec, st));
+             }
++            if (head_mode == 2)
++            {
++                if (T > 1 && step_end) step_end();
++                else INK2RT_CK(cudaStreamSynchronize(st));
++                out.resize(static_cast<size_t>(M));
++                for (int m = 0; m < M; ++m)
++                {
++                    out[m] = RowOut{};
++                    out[m].tok = h_trunk_tok_pin[m];
++                }
++                return;
++            }
+             INK2RT_CK(cudaStreamSynchronize(st));
++            if (T > 1)
++            {
++                memcpy(&head_parts[static_cast<size_t>(o.rank0) * hb], h_head_pin, hb);
++                if (gather_head) gather_head(collectives() - 1, head_parts.data(), hb);
++                if (step_end) step_end();
++                out.resize(static_cast<size_t>(M));
++                std::vector<uint8_t> row(static_cast<size_t>(T) * rb);
++                for (int m = 0; m < M; ++m)
++                {
++                    for (int r = 0; r < T; ++r) memcpy(&row[static_cast<size_t>(r) * rb], &head_parts[static_cast<size_t>(r) * hb + static_cast<size_t>(m) * rb], rb);
++                    out[m] = head_merge(row.data(), rb, T, o.nc);
++                    out[m].tok = sample_row(out[m].top, samples[m]);
++                }
++                return;
++            }
+             out.resize(static_cast<size_t>(M));
+             for (int m = 0; m < M; ++m)
+             {
+@@ -1698,6 +1763,19 @@ public:
+             out.clear();
+             return;
+         }
++        if (head_mode == 2)
++        {
++            if (T > 1 && step_end) step_end();
++            else INK2RT_CK(cudaStreamSynchronize(st));
++            out.resize(static_cast<size_t>(M));
++            for (int m = 0; m < M; ++m)
++            {
++                out[m] = RowOut{};
++                out[m].tok = h_trunk_tok_pin[m];
++            }
++            if (pf) pf->end_op(st);
++            return;
++        }
+         if (T > 1 && gather_head) gather_head(collectives() - 1, head_parts.data(), hb);
+         if (T > 1 && step_end) step_end();
+         out.resize(static_cast<size_t>(M));
+@@ -1857,7 +1935,16 @@ public:
+                         MtpWork& w = mwk[static_cast<size_t>(i)];
+                         const ink2::AttnGeom g = rank_geom(o.rank0 + i, false);
+                         const int nq = g.nh_q * g.hd, nk = g.nh_kv * g.hd;
+-                        if (x.wq_i8 != nullptr && MB <= 64)
++                        if (x.wq_q4 != nullptr && MB <= m_q4_max_m)
++                        {
++                            const ink2::GemmTargetQ4 tqkv_q4[3] = {
++                                {x.wq_q4, x.wq_q4sc, w.q, nq, 0},
++                                {x.wk_q4, x.wk_q4sc, w.kb, nk, 0},
++                                {x.wv_q4, x.wv_q4sc, w.vb, nk, 0},
++                            };
++                            ink2::gemm_multi_bf16_q4(m_x, m_q4_act, tqkv_q4, 3, MB, H, st);
++                        }
++                        else if (x.wq_i8 != nullptr && MB <= 64)
+                         {
+                             const ink2::GemmTargetI8 tqkv_i8[3] = {
+                                 {x.wq_i8, x.wq_sc, w.q, nq, 0},
+@@ -1900,13 +1987,15 @@ public:
+                         ink2::mtp_attn(a, MB, nctx_max, w.part, w.part_floats, st);
+                         if (T == 1)
+                         {
+-                            if (x.wo_i8 != nullptr && MB <= 64) ink2::gemm_bf16_i8(w.og, x.wo_i8, x.wo_sc, MB, nq, H, m_red, st);
++                            if (x.wo_q4 != nullptr && MB <= m_q4_max_m) ink2::gemm_bf16_q4(w.og, m_q4_act, x.wo_q4, x.wo_q4sc, MB, nq, H, m_red, st);
++                            else if (x.wo_i8 != nullptr && MB <= 64) ink2::gemm_bf16_i8(w.og, x.wo_i8, x.wo_sc, MB, nq, H, m_red, st);
+                             else ink2::gemm_bf16(w.og, x.wo, MB, nq, H, m_red, st);
+                         }
+                         else
+                         {
+                             float* dst_p = (o.nloc == 1 && send_slot && gather_sum_direct) ? send_slot() : (mtp_parts + static_cast<size_t>(o.rank0 + i) * n);
+-                            if (x.wo_i8 != nullptr && MB <= 64) ink2::gemm_f32_i8(w.og, x.wo_i8, x.wo_sc, MB, nq, H, dst_p, st);
++                            if (x.wo_q4 != nullptr && MB <= m_q4_max_m) ink2::gemm_f32_q4(w.og, m_q4_act, x.wo_q4, x.wo_q4sc, MB, nq, H, dst_p, st);
++                            else if (x.wo_i8 != nullptr && MB <= 64) ink2::gemm_f32_i8(w.og, x.wo_i8, x.wo_sc, MB, nq, H, dst_p, st);
+                             else ink2::gemm_f32(w.og, x.wo, MB, nq, H, dst_p, st);
+                         }
+                     }
+@@ -1927,7 +2016,15 @@ public:
+                     {
+                         const MtpRank& x = y.rk[static_cast<size_t>(i)];
+                         MtpWork& w = mwk[static_cast<size_t>(i)];
+-                        if (x.gate_i8 != nullptr && MB <= 64)
++                        if (x.gate_q4 != nullptr && MB <= m_q4_max_m)
++                        {
++                            const ink2::GemmTargetQ4 tgu_q4[2] = {
++                                {x.gate_q4, x.gate_q4sc, w.gate, iw, 0},
++                                {x.up_q4, x.up_q4sc, w.up, iw, 0},
++                            };
++                            ink2::gemm_multi_bf16_q4(m_x, m_q4_act, tgu_q4, 2, MB, H, st);
++                        }
++                        else if (x.gate_i8 != nullptr && MB <= 64)
+                         {
+                             const ink2::GemmTargetI8 tgu_i8[2] = {
+                                 {x.gate_i8, x.gate_sc, w.gate, iw, 0},
+@@ -1947,13 +2044,15 @@ public:
+                         ink2::k_ink2_mtp_swiglu<<<ink2::cells_grid(cells), 256, 0, st>>>(w.gate, w.up, cells);
+                         if (T == 1)
+                         {
+-                            if (x.down_i8 != nullptr && MB <= 64) ink2::gemm_bf16_i8(w.gate, x.down_i8, x.down_sc, MB, iw, H, m_red, st);
++                            if (x.down_q4 != nullptr && MB <= m_q4_max_m) ink2::gemm_bf16_q4(w.gate, m_q4_act, x.down_q4, x.down_q4sc, MB, iw, H, m_red, st);
++                            else if (x.down_i8 != nullptr && MB <= 64) ink2::gemm_bf16_i8(w.gate, x.down_i8, x.down_sc, MB, iw, H, m_red, st);
+                             else ink2::gemm_bf16(w.gate, x.down, MB, iw, H, m_red, st);
+                         }
+                         else
+                         {
+                             float* dst_p = (o.nloc == 1 && send_slot && gather_sum_direct) ? send_slot() : (mtp_parts + static_cast<size_t>(o.rank0 + i) * n);
+-                            if (x.down_i8 != nullptr && MB <= 64) ink2::gemm_f32_i8(w.gate, x.down_i8, x.down_sc, MB, iw, H, dst_p, st);
++                            if (x.down_q4 != nullptr && MB <= m_q4_max_m) ink2::gemm_f32_q4(w.gate, m_q4_act, x.down_q4, x.down_q4sc, MB, iw, H, dst_p, st);
++                            else if (x.down_i8 != nullptr && MB <= 64) ink2::gemm_f32_i8(w.gate, x.down_i8, x.down_sc, MB, iw, H, dst_p, st);
+                             else ink2::gemm_f32(w.gate, x.down, MB, iw, H, dst_p, st);
+                         }
+                     }
+@@ -1981,7 +2080,9 @@ public:
+                 for (int i = 0; i < o.nloc; ++i)
+                 {
+                     MtpWork& w = mwk[static_cast<size_t>(i)];
+-                    if (w.lm_i8 != nullptr && w.lm_scale != nullptr && S * K <= 64)
++                    if (w.lm_q4 != nullptr && w.lm_q4sc != nullptr && S * K <= m_q4_max_m)
++                        ink2::gemm_bf16_q4(m_hid, m_q4_act, w.lm_q4, w.lm_q4sc, S * K, H, vr, w.base, st);
++                    else if (w.lm_i8 != nullptr && w.lm_scale != nullptr && S * K <= 64)
+                         ink2::gemm_bf16_i8(m_hid, w.lm_i8, w.lm_scale, S * K, H, vr, w.base, st);
+                     else
+                         ink2::gemm_bf16(m_hid, lm[i], S * K, H, vr, w.base, st);
+@@ -1990,14 +2091,20 @@ public:
+             return coll;
+         };
+ 
+-        const bool mtp_graph_ok = use_graph && !prof.enabled && T == 1 && o.nloc == 1 && st != nullptr && h_draft_out_pin != nullptr && all_greedy && mtp_fast_argmax_on;
++        static const bool tp_graph_on_mtp = []() {
++            const char* e = std::getenv("GR8_INK2_TP_GRAPH");
++            return e ? (std::atoi(e) != 0) : true;
++        }();
++        const bool mtp_tp_graph_ok = (T == 1) || (tp_graph_on_mtp && use_far && fab_parity && send_slot && gather_sum_direct && gather_mtp_argmax);
++        const bool mtp_graph_ok = use_graph && !prof.enabled && mtp_tp_graph_ok && o.nloc == 1 && st != nullptr && h_draft_out_pin != nullptr && all_greedy && mtp_fast_argmax_on;
+         if (mtp_graph_ok)
+         {
+             const int sm_loc = ink2::mtp_splits(false, c.mtp_window, nctx_max, B);
+             const int sm_glb = ink2::mtp_splits(true, c.mtp_window, nctx_max, B);
+-            const MtpGraphKey mgk{S, K, sm_loc, sm_glb};
++            const int fab_par = (T > 1 && fab_parity) ? fab_parity() : 0;
++            const MtpGraphKey mgk{S, K, sm_loc, sm_glb, fab_par};
+             auto run_mtp_greedy = [&]() {
+-                (void)run_mtp_body_and_lm(false);
++                int coll = run_mtp_body_and_lm(false);
+                 INK2RT_CK(cudaMemsetAsync(m_state, 0, static_cast<size_t>(S) * R * 2, st));
+                 constexpr int NG = 256;
+                 MtpWork& w0 = mwk[0];
+@@ -2006,9 +2113,22 @@ public:
+                     ink2::k_ink2_mtp_inp<<<ink2::cells_grid(static_cast<size_t>(S) * 2 * R), 256, 0, st>>>(m_state, markov_w1, m_prev, m_inp, S, R);
+                     ink2::gemm_f32(m_inp, w_rec, S, 2 * R, G, m_rec, st);
+                     ink2::k_ink2_mtp_gate<<<ink2::cells_grid(static_cast<size_t>(S) * R), 256, 0, st>>>(rnn_bias, m_hidp, m_frp, m_rec, m_state, m_latent, S, K, step, R);
+-                    ink2::mtp_fold_argmax_launch(
+-                        m_latent, w0.fold_w, w0.fold_w_i8, w0.fold_scale, w0.fold_b, w0.base,
+-                        m_arg_val, m_arg_id, m_prev, m_draft_out, NG, S, K, step, R, vr, c.valid, st);
++                    if (T == 1)
++                    {
++                        ink2::mtp_fold_argmax_launch(
++                            m_latent, w0.fold_w, w0.fold_w_i8, w0.fold_scale, w0.fold_b, w0.base,
++                            m_arg_val, m_arg_id, m_prev, m_draft_out, NG, S, K, step, R, vr, c.valid, st,
++                            w0.fold_w_q4, w0.fold_q4sc);
++                    }
++                    else
++                    {
++                        void* slot_p = reinterpret_cast<void*>(send_slot());
++                        ink2::mtp_fold_argmax_pair_launch(
++                            m_latent, w0.fold_w, w0.fold_w_i8, w0.fold_scale, w0.fold_b, w0.base,
++                            m_arg_val, m_arg_id, slot_p, NG, S, K, step, R, vr, c.valid, o.rank0 * vr, st,
++                            w0.fold_w_q4, w0.fold_q4sc);
++                        gather_mtp_argmax(coll++, S, K, step, m_prev, m_draft_out);
++                    }
+                 }
+                 INK2RT_CK(cudaMemcpyAsync(h_draft_out_pin, m_draft_out, sizeof(int) * static_cast<size_t>(S) * K, cudaMemcpyDeviceToHost, st));
+             };
+@@ -2052,6 +2172,7 @@ public:
+                         graph_oom_warned = true;
+                         fprintf(stderr, "# ink2: CUDA graph instantiate OOM (mtp S=%d K=%d); falling back to eager step\n", S, K);
+                     }
++                    if (T > 1 && reset_coll) reset_coll();
+                     run_mtp_greedy();
+                 }
+                 else
+@@ -2065,7 +2186,8 @@ public:
+             {
+                 INK2RT_CK(cudaGraphLaunch(exec, st));
+             }
+-            INK2RT_CK(cudaStreamSynchronize(st));
++            if (T > 1 && step_end) step_end();
++            else INK2RT_CK(cudaStreamSynchronize(st));
+             memcpy(out.data(), h_draft_out_pin, sizeof(int) * static_cast<size_t>(S) * K);
+             return;
+         }
+@@ -2087,14 +2209,16 @@ public:
+                     {
+                         ink2::mtp_fold_argmax_launch(
+                             m_latent, w0.fold_w, w0.fold_w_i8, w0.fold_scale, w0.fold_b, w0.base,
+-                            m_arg_val, m_arg_id, m_prev, m_draft_out, NG, S, K, step, R, vr, c.valid, st);
++                            m_arg_val, m_arg_id, m_prev, m_draft_out, NG, S, K, step, R, vr, c.valid, st,
++                            w0.fold_w_q4, w0.fold_q4sc);
+                     }
+                     else
+                     {
+                         void* slot_p = reinterpret_cast<void*>(send_slot());
+                         ink2::mtp_fold_argmax_pair_launch(
+                             m_latent, w0.fold_w, w0.fold_w_i8, w0.fold_scale, w0.fold_b, w0.base,
+-                            m_arg_val, m_arg_id, slot_p, NG, S, K, step, R, vr, c.valid, o.rank0 * vr, st);
++                            m_arg_val, m_arg_id, slot_p, NG, S, K, step, R, vr, c.valid, o.rank0 * vr, st,
++                            w0.fold_w_q4, w0.fold_q4sc);
+                     }
+                 }
+                 if (T > 1)
+@@ -2644,7 +2768,29 @@ private:
+             w.fold_b = dalloc<uint16_t>(static_cast<size_t>(vr));
+             ink2::k_ink2_mtp_fold<<<vr, 256, 0, 0>>>(lm[static_cast<size_t>(i)], how, hob, w.fold_w, w.fold_b, H, R);
+             const bool mtp_i8_on = knob::ink2_mtp_int8_lm();
+-            if (mtp_i8_on && (H % 64 == 0) && (R % 8 == 0))
++            const char* q4_env = std::getenv("GR8_INK2_MTP_Q4");
++            const int mtp_q4_mode = q4_env ? std::atoi(q4_env) : 0;   // 0=INT8 (default, best code accept), 1=full Q4, 2=Q4+INT8 fold, 3=Q4 lm_head + INT8 body/fold
++            if (mtp_i8_on && mtp_q4_mode > 0 && (H % 32 == 0) && (R % 32 == 0))
++            {
++                auto q4_mat = [&](const uint16_t* src, int N, int K, uint8_t*& dst_qs, __half*& dst_sc) {
++                    const size_t nblk = static_cast<size_t>(N) * static_cast<size_t>(K >> 5);
++                    dst_qs = dalloc<uint8_t>(static_cast<size_t>(N) * static_cast<size_t>(K >> 1));
++                    dst_sc = dalloc<__half>(nblk);
++                    ink2::k_ink2_bf16_to_q4_soa<<<static_cast<unsigned>((nblk + 7) / 8), 256, 0, 0>>>(src, dst_qs, dst_sc, nblk);
++                };
++                q4_mat(lm[static_cast<size_t>(i)], vr, H, w.lm_q4, w.lm_q4sc);
++                if (mtp_q4_mode == 1)
++                {
++                    q4_mat(w.fold_w, vr, R, w.fold_w_q4, w.fold_q4sc);
++                }
++                else
++                {
++                    w.fold_w_i8 = dalloc<int8_t>(static_cast<size_t>(vr) * R);
++                    w.fold_scale = dalloc<float>(static_cast<size_t>(vr));
++                    ink2::k_ink2_quant_row_i8<<<static_cast<unsigned>((vr + 3) / 4), 128, 0, 0>>>(w.fold_w, w.fold_w_i8, w.fold_scale, vr, R);
++                }
++            }
++            else if (mtp_i8_on && (H % 64 == 0) && (R % 8 == 0))
+             {
+                 w.lm_i8 = dalloc<int8_t>(static_cast<size_t>(vr) * H);
+                 w.lm_scale = dalloc<float>(static_cast<size_t>(vr));
+@@ -2656,11 +2802,59 @@ private:
+             }
+         }
+         size_t mtp_body_i8_bytes = 0;
++        size_t mtp_body_q4_bytes = 0;
+         {
+             const bool mtp_i8_on = knob::ink2_mtp_int8_lm();
++            const char* q4_env = std::getenv("GR8_INK2_MTP_Q4");
++            const int mtp_q4_mode = q4_env ? std::atoi(q4_env) : 0;
+             const int iw_l = c.mtp_inter / T;
+-            if (mtp_i8_on && (H % 128 == 0) && (iw_l % 128 == 0))
++            if (mtp_i8_on && (mtp_q4_mode == 1 || mtp_q4_mode == 2) && (H % 32 == 0) && (iw_l % 32 == 0))
++            {
++                int max_k = std::max(H, iw_l);
++                auto q4mat = [&](const uint16_t* src, int N, int K, uint8_t*& dst_qs, __half*& dst_sc) {
++                    const size_t nblk = static_cast<size_t>(N) * static_cast<size_t>(K >> 5);
++                    dst_qs = dalloc<uint8_t>(static_cast<size_t>(N) * static_cast<size_t>(K >> 1));
++                    dst_sc = dalloc<__half>(nblk);
++                    ink2::k_ink2_bf16_to_q4_soa<<<static_cast<unsigned>((nblk + 7) / 8), 256, 0, 0>>>(src, dst_qs, dst_sc, nblk);
++                    mtp_body_q4_bytes += static_cast<size_t>(N) * static_cast<size_t>(K >> 1) + nblk * sizeof(__half);
++                };
++                for (int l = 0; l < nl; ++l)
++                {
++                    MtpLayer& y = ML[static_cast<size_t>(l)];
++                    for (int i = 0; i < o.nloc; ++i)
++                    {
++                        MtpRank& x = y.rk[static_cast<size_t>(i)];
++                        const ink2::AttnGeom g = rank_geom(o.rank0 + i, false);
++                        const int nq_l = g.nh_q * g.hd, nk_l = g.nh_kv * g.hd;
++                        max_k = std::max(max_k, nq_l);
++                        if ((nq_l % 32 == 0) && (nk_l % 32 == 0))
++                        {
++                            q4mat(x.wq, nq_l, H, x.wq_q4, x.wq_q4sc);
++                            q4mat(x.wk, nk_l, H, x.wk_q4, x.wk_q4sc);
++                            q4mat(x.wv, nk_l, H, x.wv_q4, x.wv_q4sc);
++                            q4mat(x.wkc, nk_l, H, x.wkc_q4, x.wkc_q4sc);
++                            q4mat(x.wvc, nk_l, H, x.wvc_q4, x.wvc_q4sc);
++                            q4mat(x.wo, H, nq_l, x.wo_q4, x.wo_q4sc);
++                            q4mat(x.gate, iw_l, H, x.gate_q4, x.gate_q4sc);
++                            q4mat(x.up, iw_l, H, x.up_q4, x.up_q4sc);
++                            q4mat(x.down, H, iw_l, x.down_q4, x.down_q4sc);
++                        }
++                    }
++                }
++                m_q4_max_m = 64;
++                m_q4_act.q = dalloc<int8_t>(static_cast<size_t>(m_q4_max_m) * static_cast<size_t>(max_k));
++                m_q4_act.sc = dalloc<float>(static_cast<size_t>(m_q4_max_m) * static_cast<size_t>(max_k >> 5));
++                m_q4_act.isum = dalloc<int>(static_cast<size_t>(m_q4_max_m) * static_cast<size_t>(max_k >> 4));
++            }
++            else if (mtp_i8_on && (H % 128 == 0) && (iw_l % 128 == 0))
+             {
++                if (mtp_q4_mode == 3)
++                {
++                    m_q4_max_m = 64;
++                    m_q4_act.q = dalloc<int8_t>(static_cast<size_t>(m_q4_max_m) * static_cast<size_t>(H));
++                    m_q4_act.sc = dalloc<float>(static_cast<size_t>(m_q4_max_m) * static_cast<size_t>(H >> 5));
++                    m_q4_act.isum = dalloc<int>(static_cast<size_t>(m_q4_max_m) * static_cast<size_t>(H >> 4));
++                }
+                 auto qmat = [&](const uint16_t* src, int N, int K, int8_t*& dst, float*& sc) {
+                     dst = dalloc<int8_t>(static_cast<size_t>(N) * K);
+                     sc = dalloc<float>(static_cast<size_t>(N));
+@@ -2690,7 +2884,18 @@ private:
+             }
+         }
+         INK2RT_CK(cudaDeviceSynchronize());
+-        if (!mwk.empty() && mwk[0].lm_i8 != nullptr)
++        if (!mwk.empty() && mwk[0].lm_q4 != nullptr)
++        {
++            const size_t lm_q4_b = static_cast<size_t>(vr) * static_cast<size_t>(H >> 1) + static_cast<size_t>(vr) * static_cast<size_t>(H >> 5) * sizeof(__half);
++            const size_t fold_b = mwk[0].fold_w_q4 != nullptr
++                ? (static_cast<size_t>(vr) * static_cast<size_t>(R >> 1) + static_cast<size_t>(vr) * static_cast<size_t>(R >> 5) * sizeof(__half))
++                : (static_cast<size_t>(vr) * R + static_cast<size_t>(vr) * sizeof(float));
++            fprintf(stderr, "# ink2: drafter Q4_0 lm_head + %s fold_w + %s body enabled (%.1f MiB, exact BF16 trunk verification)\n",
++                    mwk[0].fold_w_q4 != nullptr ? "Q4_0" : "INT8",
++                    mtp_body_q4_bytes > 0 ? "Q4_0" : "INT8",
++                    (lm_q4_b + fold_b + mtp_body_q4_bytes + mtp_body_i8_bytes) / (1024.0 * 1024.0));
++        }
++        else if (!mwk.empty() && mwk[0].lm_i8 != nullptr)
+             fprintf(stderr, "# ink2: drafter INT8 lm_head + fold_w + body enabled (%.1f MiB, exact BF16 trunk verification)\n",
+                     (static_cast<size_t>(vr) * (H + R) + static_cast<size_t>(vr) * 8 + mtp_body_i8_bytes) / (1024.0 * 1024.0));
+         fprintf(stderr, "# ink2: drafter of %d layers, %d taps, block %d, %d drafts a round, window %d, rank %d\n", nl, ntaps, B, o.mtp, c.mtp_window, R);
+@@ -2710,11 +2915,22 @@ private:
+                 MtpWork& w = mwk[static_cast<size_t>(i)];
+                 const ink2::AttnGeom g = rank_geom(o.rank0 + i, false);
+                 const int nk = g.nh_kv * g.hd;
+-                const ink2::GemmTarget tkv[2] = {
+-                    {x.wkc, w.ck, nk, ink2::GEMM_BF16, 0},
+-                    {x.wvc, w.cv, nk, ink2::GEMM_BF16, 0},
+-                };
+-                ink2::gemm_multi(ctx_x, tkv, 2, M, H, st);
++                if (x.wkc_q4 != nullptr && M <= m_q4_max_m)
++                {
++                    const ink2::GemmTargetQ4 tkv_q4[2] = {
++                        {x.wkc_q4, x.wkc_q4sc, w.ck, nk, 0},
++                        {x.wvc_q4, x.wvc_q4sc, w.cv, nk, 0},
++                    };
++                    ink2::gemm_multi_bf16_q4(ctx_x, m_q4_act, tkv_q4, 2, M, H, st);
++                }
++                else
++                {
++                    const ink2::GemmTarget tkv[2] = {
++                        {x.wkc, w.ck, nk, ink2::GEMM_BF16, 0},
++                        {x.wvc, w.cv, nk, ink2::GEMM_BF16, 0},
++                    };
++                    ink2::gemm_multi(ctx_x, tkv, 2, M, H, st);
++                }
+                 ink2::mtp_head_norm_rope(w.ck, y.k_norm_ctx, rw.pos, inv_freq, M, g.nh_kv, g.hd, st);
+                 ink2::k_ink2_mtp_ctx_store<<<ink2::cells_grid(static_cast<size_t>(M) * nk), 256, 0, st>>>(w.ck, w.cv, x.ring, x.pages, mtp_page_table, max_pps, rw, am, M, nk,
+                                                                                                          c.mtp_window);
+@@ -3168,16 +3384,19 @@ private:
+     int *m_slot = nullptr, *m_nctx = nullptr, *m_gold = nullptr, *m_prev = nullptr, *m_pos = nullptr;
+     float *m_arg_val = nullptr;
+     int *m_arg_id = nullptr, *m_draft_out = nullptr;
++    ink2::MtpQ4Act m_q4_act{};
++    int m_q4_max_m = 0;
+     float *h_arg_val = nullptr;
+     int *h_arg_id = nullptr;
++    int *d_trunk_tok = nullptr;
+     cudaStream_t stream = nullptr;
+-    int *h_meta_pin = nullptr, *h_mtp_meta_pin = nullptr, *h_draft_out_pin = nullptr;
++    int *h_meta_pin = nullptr, *h_mtp_meta_pin = nullptr, *h_draft_out_pin = nullptr, *h_trunk_tok_pin = nullptr;
+     uint8_t *h_head_pin = nullptr, *h_acc_pin = nullptr;
+     bool use_graph = false;
+     size_t max_graphs = 64;
+     bool graph_oom_warned = false;
+-    using FwdGraphKey = std::tuple<int, int, int, int, int, int, int>;
+-    using MtpGraphKey = std::tuple<int, int, int, int>;
++    using FwdGraphKey = std::tuple<int, int, int, int, int, int, int, int>;
++    using MtpGraphKey = std::tuple<int, int, int, int, int>;
+     GraphLruCache<FwdGraphKey, cudaGraphExec_t> fwd_graphs;
+     GraphLruCache<MtpGraphKey, cudaGraphExec_t> mtp_graphs;
+     ink2::CommitLayerDesc* commit_descs = nullptr;
+-- 
+2.55.0
+

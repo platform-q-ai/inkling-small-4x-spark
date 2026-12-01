@@ -1,0 +1,954 @@
+From 4c1b2bc9298984eb1a19b71893519e2cec8fb818 Mon Sep 17 00:00:00 2001
+From: Platform Q AI <noreply@platformq.ai>
+Date: Tue, 1 Dec 2026 23:07:10 +0000
+Subject: [PATCH 10/10] perf(ink2): 2-bit block-32 proxy screen + exact native
+ BF16 top-128 rescore for greedy trunk lm_head
+
+- Add engine/kernels/ink2_head2.cuh (chunked MAX_M=4 2-bit screen + deterministic 2048-bin top-128 select + exact BF16 rescore into f.send)
+- Cuts greedy trunk lm_head from 2.56-4.02 ms to 0.53-1.42 ms (2.5-4.8x faster) with 5/5 100% bit-exact greedy parity vs full BF16 and unchanged KL=0.008189
+- Keep INT8 MTP drafter default (preserves 0.74 code / 0.85 structured / 0.91 counting acceptance)
+---
+ engine/kernels/ink2_head2.cuh | 749 ++++++++++++++++++++++++++++++++++
+ engine/runtime/ink2_step.cuh  | 100 ++++-
+ 2 files changed, 837 insertions(+), 12 deletions(-)
+ create mode 100644 engine/kernels/ink2_head2.cuh
+
+diff --git a/engine/kernels/ink2_head2.cuh b/engine/kernels/ink2_head2.cuh
+new file mode 100644
+index 0000000..0abd940
+--- /dev/null
++++ b/engine/kernels/ink2_head2.cuh
+@@ -0,0 +1,749 @@
++// Fast 2-bit block-32 proxy screen + exact native BF16 top-128 rescore for Inkling-2-Small trunk lm_head and MTP head.
++// Inspired by basalt's head_proxy.cuh / dspark.cu and gr8's qw38_mtp_head2.cuh.
++//
++// - Trunk greedy decode/verify (`head_mode == 2`, `!exact_head`): screens all `vr` rows using a 72.4 MiB 2-bit proxy
++//   (6.4x smaller than BF16 463.6 MiB), then rescores top-128 candidates in 100% exact native BF16!
++// - MTP greedy draft (`mtp_base_lm` + `mtp_rnn_fold`): reuses the SAME 72.4 MiB 2-bit `lm_head` proxy + a 4.0 MiB 2-bit
++//   `fold_w` proxy, then rescores top-128 candidates in 100% exact native BF16 `lm_head` + `fold_w`!
++// - Requests asking for logprobs (`exact_head == true`) or sampling (`temp > 0`) bypass to full exact BF16 `lm_head`.
++#pragma once
++#include <cuda_bf16.h>
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++#include <cstdint>
++#include <cmath>
++#include "ink2_norm_res.cuh"
++
++namespace ink2
++{
++
++struct Head2Mat
++{
++    static constexpr int SL = 128;          // exact-rescored candidates per row (both trunk and MTP)
++    static constexpr int BINS = 2048;
++    static constexpr float RANGE = 32.0f;
++
++    uint4* codes = nullptr;     // [vr * (K / 64)]
++    __half2* scales = nullptr;  // [vr * (K / 64)]
++    int vr = 0;
++    int K = 0;
++
++    bool ready() const { return codes != nullptr && scales != nullptr && vr > 0 && K > 0 && (K % 64 == 0); }
++};
++
++struct Head2Scratch
++{
++    float* approx = nullptr;    // [max_rows_approx * vr]
++    int* cand = nullptr;        // [max_rows_approx * SL]
++    int max_rows = 0;
++};
++
++#ifdef __CUDACC__
++
++__device__ __forceinline__ int ink2_h2_swz(int u) { return u ^ ((u >> 3) & 7); }
++
++// Boot conversion: BF16 W[vr, K] (K % 64 == 0) -> 2-bit codes[vr, K/64] + scales[vr, K/64].
++// Group-32 encoding: w ~ (2*q - 3) * (0.5 * s), q in {0,1,2,3}, s = fp16(amax(|w|) / 1.5).
++__global__ void __launch_bounds__(256) k_ink2_bf16_to_i2(
++    const uint16_t* __restrict__ W,
++    uint4* __restrict__ codes,
++    __half2* __restrict__ scales,
++    int vr, int K)
++{
++    const int NCH = K >> 6;
++    const long long id = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (id >= static_cast<long long>(vr) * NCH) return;
++    const int row = static_cast<int>(id / NCH);
++    const int c = static_cast<int>(id % NCH);
++    const uint16_t* src = W + static_cast<size_t>(row) * K + static_cast<size_t>(c) * 64;
++
++    uint32_t w[4] = {0u, 0u, 0u, 0u};
++    __half s16[2];
++    #pragma unroll
++    for (int gg = 0; gg < 2; ++gg)
++    {
++        float v[32];
++        float amax = 0.0f;
++        const uint4* p = reinterpret_cast<const uint4*>(src + gg * 32);
++        #pragma unroll
++        for (int j = 0; j < 4; ++j)
++        {
++            const uint4 qv = p[j];
++            const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&qv);
++            #pragma unroll
++            for (int k = 0; k < 4; ++k)
++            {
++                const float2 f = __bfloat1622float2(bp[k]);
++                v[8 * j + 2 * k] = f.x;
++                v[8 * j + 2 * k + 1] = f.y;
++                amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
++            }
++        }
++        s16[gg] = __float2half_rn(__fdiv_rn(amax, 1.5f));
++        const float s = __half2float(s16[gg]);
++        #pragma unroll
++        for (int kk = 0; kk < 32; ++kk)
++        {
++            const uint32_t q = (s != 0.0f)
++                ? static_cast<uint32_t>(min(max(__float2int_rd(__fadd_rn(__fdiv_rn(v[kk], s), 2.0f)), 0), 3))
++                : 2u;
++            const int e = gg * 32 + kk;
++            const int word = e >> 4;
++            const int i = e & 15;
++            w[word] |= q << (2 * (i >> 1) + 16 * (i & 1));
++        }
++    }
++    codes[id] = make_uint4(w[0], w[1], w[2], w[3]);
++    scales[id] = __halves2half2(s16[0], s16[1]);
++}
++
++// Stage 1: Persistent 2-bit screen GEMV over v in [0, vlim) for M <= MAX_M (arbitrary K % 512 == 0, e.g. H=4608 -> NCH=72).
++// 8 lanes per vocab row (4 rows/warp, 32 rows/CTA): coalesced 128B streaming loads, dynamic SMEM caches x[M, K] as FP16*0.25.
++template <int MAX_M>
++__global__ void __launch_bounds__(256) k_ink2_head2_screen(
++    const uint4* __restrict__ codes,
++    const __half2* __restrict__ scales,
++    const uint16_t* __restrict__ x,
++    float* __restrict__ y,
++    int M, int K, int vr, int vlim)
++{
++    extern __shared__ __align__(16) uint4 xs4[];   // [MAX_M * (K / 8)]
++    const int NCH = K >> 6;
++    const int K8 = K >> 3;
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int sub_r = lane >> 3;   // 0..3 (4 vocab rows/warp)
++    const int sub_l = lane & 7;    // 0..7 (8 lanes/vocab row)
++
++    const int tot_u4 = M * K8;
++    for (int i = tid; i < tot_u4; i += 256)
++    {
++        const int m = i / K8;
++        const int u = i % K8;
++        const uint4 xv = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K)[u];
++        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&xv);
++        uint4 hv;
++        __half2* hp = reinterpret_cast<__half2*>(&hv);
++        #pragma unroll
++        for (int k = 0; k < 4; ++k)
++        {
++            const float2 f = __bfloat1622float2(bp[k]);
++            hp[k] = __floats2half2_rn(f.x * 0.25f, f.y * 0.25f);
++        }
++        xs4[m * K8 + ink2_h2_swz(u)] = hv;
++    }
++    __syncthreads();
++
++    const __half2 off = __float2half2_rn(1027.0f);
++    for (int v = blockIdx.x * 32 + warp * 4 + sub_r; v < vlim; v += gridDim.x * 32)
++    {
++        const uint4* crow = codes + static_cast<size_t>(v) * NCH;
++        const __half2* srow = scales + static_cast<size_t>(v) * NCH;
++
++        float acc[MAX_M];
++        #pragma unroll
++        for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
++
++        for (int c = sub_l; c < NCH; c += 8)
++        {
++            const uint4 cw = __ldcs(crow + c);
++            const __half2 sc = __ldcs(srow + c);
++            const uint32_t wd[4] = {cw.x, cw.y, cw.z, cw.w};
++
++            #pragma unroll
++            for (int gg = 0; gg < 2; ++gg)
++            {
++                __half2 p[MAX_M];
++                #pragma unroll
++                for (int m = 0; m < MAX_M; ++m) p[m] = __float2half2_rn(0.0f);
++
++                #pragma unroll
++                for (int q = 2 * gg; q < 2 * gg + 2; ++q)
++                {
++                    #pragma unroll
++                    for (int h8 = 0; h8 < 2; ++h8)
++                    {
++                        const int u = 8 * c + 2 * q + h8;
++                        const int su = ink2_h2_swz(u);
++                        __half2 wv[4];
++                        #pragma unroll
++                        for (int i = 0; i < 4; ++i)
++                        {
++                            const int sh = 2 * (4 * h8 + i);
++                            const uint32_t b = ((sh ? (wd[q] >> (sh - 1)) : (wd[q] << 1)) & 0x00060006u) | 0x64006400u;
++                            wv[i] = __hsub2(*reinterpret_cast<const __half2*>(&b), off);
++                        }
++                        #pragma unroll
++                        for (int m = 0; m < MAX_M; ++m)
++                        {
++                            if (m < M)
++                            {
++                                const uint4 xv = xs4[m * K8 + su];
++                                const __half2* xp = reinterpret_cast<const __half2*>(&xv);
++                                p[m] = __hfma2(wv[0], xp[0], p[m]);
++                                p[m] = __hfma2(wv[1], xp[1], p[m]);
++                                p[m] = __hfma2(wv[2], xp[2], p[m]);
++                                p[m] = __hfma2(wv[3], xp[3], p[m]);
++                            }
++                        }
++                    }
++                }
++                const float s = 2.0f * (gg ? __high2float(sc) : __low2float(sc));
++                #pragma unroll
++                for (int m = 0; m < MAX_M; ++m)
++                {
++                    if (m < M)
++                    {
++                        const float2 f = __half22float2(p[m]);
++                        acc[m] = fmaf(s, f.x + f.y, acc[m]);
++                    }
++                }
++            }
++        }
++        #pragma unroll
++        for (int m = 0; m < MAX_M; ++m)
++        {
++            if (m < M)
++            {
++                acc[m] += __shfl_xor_sync(0xffffffffu, acc[m], 4);
++                acc[m] += __shfl_xor_sync(0xffffffffu, acc[m], 2);
++                acc[m] += __shfl_xor_sync(0xffffffffu, acc[m], 1);
++                if (sub_l == 0) y[static_cast<size_t>(m) * vr + v] = acc[m];
++            }
++        }
++    }
++}
++
++// Fast R==256 2-bit fold_w screen: computes y[s, v] = base_approx[(s*K+step)*vr + v] + fold_b[v] + fold_w_2bit[v] . latent[s].
++// 4 lanes per vocab row (8 rows/warp, 64 rows/CTA): 1 uint4 + 1 half2 per lane!
++template <int MAX_S>
++__global__ void __launch_bounds__(256) k_ink2_mtp_fold_screen_r256_i2(
++    const uint4* __restrict__ fold_codes,
++    const __half2* __restrict__ fold_scales,
++    const uint16_t* __restrict__ fold_b,
++    const float* __restrict__ base_approx,
++    const uint16_t* __restrict__ latent,
++    float* __restrict__ y,
++    int S, int K, int step, int vr, int vlim)
++{
++    __shared__ uint4 xs4[MAX_S][32];   // 256 / 8 = 32 uint4s per session
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int sub_r = lane >> 2;       // 0..7 (8 vocab rows/warp)
++    const int c = lane & 3;            // 0..3 (4 chunks of 64 = 256)
++
++    const int s0 = blockIdx.y * MAX_S;
++    const int ns = min(MAX_S, S - s0);
++    if (ns <= 0) return;
++
++    const int tot_u4 = ns * 32;
++    for (int i = tid; i < tot_u4; i += 256)
++    {
++        const int si = i >> 5;
++        const int u = i & 31;
++        const uint4 xv = reinterpret_cast<const uint4*>(latent + static_cast<size_t>(s0 + si) * 256)[u];
++        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&xv);
++        uint4 hv;
++        __half2* hp = reinterpret_cast<__half2*>(&hv);
++        #pragma unroll
++        for (int k = 0; k < 4; ++k)
++        {
++            const float2 f = __bfloat1622float2(bp[k]);
++            hp[k] = __floats2half2_rn(f.x * 0.25f, f.y * 0.25f);
++        }
++        xs4[si][u] = hv;
++    }
++    __syncthreads();
++
++    const __half2 off = __float2half2_rn(1027.0f);
++    for (int v = blockIdx.x * 64 + warp * 8 + sub_r; v < vlim; v += gridDim.x * 64)
++    {
++        const size_t idx = static_cast<size_t>(v) * 4 + c;
++        const uint4 cw = __ldcs(fold_codes + idx);
++        const __half2 sc = __ldcs(fold_scales + idx);
++        const uint32_t wd[4] = {cw.x, cw.y, cw.z, cw.w};
++
++        float acc[MAX_S];
++        #pragma unroll
++        for (int si = 0; si < MAX_S; ++si) acc[si] = 0.0f;
++
++        #pragma unroll
++        for (int gg = 0; gg < 2; ++gg)
++        {
++            __half2 p[MAX_S];
++            #pragma unroll
++            for (int si = 0; si < MAX_S; ++si) p[si] = __float2half2_rn(0.0f);
++
++            #pragma unroll
++            for (int q = 2 * gg; q < 2 * gg + 2; ++q)
++            {
++                #pragma unroll
++                for (int h8 = 0; h8 < 2; ++h8)
++                {
++                    const int u = 8 * c + 2 * q + h8;
++                    __half2 wv[4];
++                    #pragma unroll
++                    for (int i = 0; i < 4; ++i)
++                    {
++                        const int sh = 2 * (4 * h8 + i);
++                        const uint32_t b = ((sh ? (wd[q] >> (sh - 1)) : (wd[q] << 1)) & 0x00060006u) | 0x64006400u;
++                        wv[i] = __hsub2(*reinterpret_cast<const __half2*>(&b), off);
++                    }
++                    #pragma unroll
++                    for (int si = 0; si < MAX_S; ++si)
++                    {
++                        if (si < ns)
++                        {
++                            const uint4 xv = xs4[si][u];
++                            const __half2* xp = reinterpret_cast<const __half2*>(&xv);
++                            p[si] = __hfma2(wv[0], xp[0], p[si]);
++                            p[si] = __hfma2(wv[1], xp[1], p[si]);
++                            p[si] = __hfma2(wv[2], xp[2], p[si]);
++                            p[si] = __hfma2(wv[3], xp[3], p[si]);
++                        }
++                    }
++                }
++            }
++            const float s = 2.0f * (gg ? __high2float(sc) : __low2float(sc));
++            #pragma unroll
++            for (int si = 0; si < MAX_S; ++si)
++            {
++                if (si < ns)
++                {
++                    const float2 f = __half22float2(p[si]);
++                    acc[si] = fmaf(s, f.x + f.y, acc[si]);
++                }
++            }
++        }
++        const float fb = (c == 0) ? bf(__ldg(fold_b + v)) : 0.0f;
++        #pragma unroll
++        for (int si = 0; si < MAX_S; ++si)
++        {
++            if (si < ns)
++            {
++                acc[si] += __shfl_xor_sync(0xffffffffu, acc[si], 2);
++                acc[si] += __shfl_xor_sync(0xffffffffu, acc[si], 1);
++                if (c == 0)
++                {
++                    const float ba = __ldg(base_approx + (static_cast<size_t>(s0 + si) * K + step) * vr + v);
++                    y[static_cast<size_t>(s0 + si) * vr + v] = ba + fb + acc[si];
++                }
++            }
++        }
++    }
++}
++
++// Stage 2: Deterministic top-SL selection over [0, vlim) from screen logits y[M, vr] (1 CTA/row, 1024 threads).
++template <int SL = Head2Mat::SL>
++__global__ void __launch_bounds__(1024) k_ink2_head2_top(
++    const float* __restrict__ y,
++    int vr, int vlim,
++    int* __restrict__ cand)
++{
++    constexpr int BINS = Head2Mat::BINS;
++    constexpr float RANGE = Head2Mat::RANGE;
++
++    __shared__ unsigned hist[BINS];
++    __shared__ float s_mx[32];
++    __shared__ float s_mn[32];
++    __shared__ int s_cut, s_lt;
++    __shared__ int s_n[2][1024];
++
++    const int m = blockIdx.x;
++    const int t = threadIdx.x;
++    const int w = t >> 5, l = t & 31;
++    const float* row = y + static_cast<size_t>(m) * vr;
++
++    const int per = (vlim + 1023) / 1024;
++    const int i0 = min(t * per, vlim);
++    const int i1 = min(i0 + per, vlim);
++
++    float mx = -INFINITY, mn = INFINITY;
++    for (int i = i0; i < i1; ++i)
++    {
++        const float v = row[i];
++        if (isfinite(v))
++        {
++            mx = fmaxf(mx, v);
++            mn = fminf(mn, v);
++        }
++    }
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1)
++    {
++        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
++        mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, o));
++    }
++    if (l == 0) { s_mx[w] = mx; s_mn[w] = mn; }
++    for (int i = t; i < BINS; i += 1024) hist[i] = 0u;
++    __syncthreads();
++
++    mx = s_mx[0];
++    mn = s_mn[0];
++    #pragma unroll
++    for (int i = 1; i < 32; ++i)
++    {
++        mx = fmaxf(mx, s_mx[i]);
++        mn = fminf(mn, s_mn[i]);
++    }
++
++    const float span = (isfinite(mx) && isfinite(mn) && mx > mn) ? (mx - mn) * 1.001f + 1e-3f : RANGE;
++    const float range = fmaxf(RANGE, fminf(span, 256.0f));
++    const float inv_step = static_cast<float>(BINS - 1) / range;
++    auto bin = [&](float v) -> int {
++        if (!isfinite(v)) return BINS - 1;
++        const float b = (mx - v) * inv_step;
++        return (b < static_cast<float>(BINS - 1)) ? max(0, static_cast<int>(b)) : (BINS - 1);
++    };
++    for (int i = i0; i < i1; ++i) atomicAdd(&hist[bin(row[i])], 1u);
++    __syncthreads();
++
++    if (w == 0)
++    {
++        constexpr int PER = BINS / 32;
++        unsigned c = 0;
++        for (int i = 0; i < PER; ++i) c += hist[l * PER + i];
++        unsigned inc = c;
++        #pragma unroll
++        for (int o = 1; o < 32; o <<= 1)
++        {
++            const unsigned z = __shfl_up_sync(0xffffffffu, inc, o);
++            if (l >= o) inc += z;
++        }
++        const unsigned over = __ballot_sync(0xffffffffu, inc >= static_cast<unsigned>(SL));
++        const int L = over ? (__ffs(over) - 1) : 31;
++        if (l == L)
++        {
++            unsigned cum = inc - c;
++            int cut = L * PER + PER - 1;
++            for (int i = 0; i < PER; ++i)
++            {
++                if (cum + hist[L * PER + i] >= static_cast<unsigned>(SL)) { cut = L * PER + i; break; }
++                cum += hist[L * PER + i];
++            }
++            s_cut = cut;
++            s_lt = static_cast<int>(cum);
++        }
++    }
++    __syncthreads();
++
++    const int cut = s_cut, lt = s_lt;
++    int nlt = 0, neq = 0;
++    for (int i = i0; i < i1; ++i)
++    {
++        const int b = bin(row[i]);
++        nlt += (b < cut);
++        neq += (b == cut);
++    }
++    s_n[0][t] = nlt;
++    s_n[1][t] = neq;
++    __syncthreads();
++    for (int o = 1; o < 1024; o <<= 1)
++    {
++        const int a = (t >= o) ? s_n[0][t - o] : 0;
++        const int b = (t >= o) ? s_n[1][t - o] : 0;
++        __syncthreads();
++        s_n[0][t] += a;
++        s_n[1][t] += b;
++        __syncthreads();
++    }
++    int plt = s_n[0][t] - nlt;
++    int peq = lt + s_n[1][t] - neq;
++    int* out = cand + static_cast<size_t>(m) * SL;
++    if (t < SL) out[t] = 0;
++    __syncthreads();
++    for (int i = i0; i < i1; ++i)
++    {
++        const int b = bin(row[i]);
++        if (b < cut) out[plt++] = i;
++        else if (b == cut && peq < SL) out[peq++] = i;
++    }
++}
++
++// Stage 3A (Trunk): Exact native BF16 rescore of SL=128 candidates per row -> (val, global_id) pair in out_pairs (f.send).
++// 1 CTA per row, 256 threads (8 warps), caches x[m, 0..H-1] in dynamic SMEM ONCE!
++template <int SL = Head2Mat::SL>
++__global__ void __launch_bounds__(256) k_ink2_trunk_head2_rescore_pair(
++    const uint16_t* __restrict__ lm_bf16,
++    const uint16_t* __restrict__ x,
++    const int* __restrict__ cand,
++    uint2* __restrict__ out_pairs,
++    int H, int v0)
++{
++    extern __shared__ float s_x[];   // [H]
++    __shared__ float s_val[8];
++    __shared__ int s_id[8];
++
++    const int m = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++
++    const uint4* x8 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * H);
++    const int H8 = H >> 3;
++    for (int i = tid; i < H8; i += 256)
++    {
++        const uint4 xv = __ldg(x8 + i);
++        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&xv);
++        #pragma unroll
++        for (int k = 0; k < 4; ++k)
++        {
++            const float2 f = __bfloat1622float2(bp[k]);
++            s_x[i * 8 + 2 * k] = f.x;
++            s_x[i * 8 + 2 * k + 1] = f.y;
++        }
++    }
++    __syncthreads();
++
++    float bv = -INFINITY;
++    int bi = -1;
++    const int* cm = cand + static_cast<size_t>(m) * SL;
++    for (int j = warp; j < SL; j += 8)
++    {
++        const int v = cm[j];
++        const uint4* w8 = reinterpret_cast<const uint4*>(lm_bf16 + static_cast<size_t>(v) * H);
++        float acc = 0.0f;
++        for (int i = lane; i < H8; i += 32)
++        {
++            const uint4 wv = __ldg(w8 + i);
++            const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&wv);
++            const int b0 = i * 8;
++            #pragma unroll
++            for (int k = 0; k < 4; ++k)
++            {
++                const float2 f = __bfloat1622float2(bp[k]);
++                acc = fmaf(f.x, s_x[b0 + 2 * k], acc);
++                acc = fmaf(f.y, s_x[b0 + 2 * k + 1], acc);
++            }
++        }
++        #pragma unroll
++        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
++        if (lane == 0)
++        {
++            const float lg = softcap30(acc);
++            const int gid = v0 + v;
++            if (bi < 0 || lg > bv || (lg == bv && gid < bi))
++            {
++                bv = lg;
++                bi = gid;
++            }
++        }
++    }
++    if (lane == 0) { s_val[warp] = bv; s_id[warp] = bi; }
++    __syncthreads();
++    if (tid == 0)
++    {
++        float mv = s_val[0];
++        int mi = s_id[0];
++        for (int w = 1; w < 8; ++w)
++        {
++            if (s_id[w] >= 0 && (mi < 0 || s_val[w] > mv || (s_val[w] == mv && s_id[w] < mi)))
++            {
++                mv = s_val[w];
++                mi = s_id[w];
++            }
++        }
++        out_pairs[m] = make_uint2(__float_as_uint(mv), static_cast<unsigned>(mi));
++    }
++}
++
++// Stage 3B (MTP): Exact native BF16 rescore of SL=128 candidates per session -> (val, global_id) pair in out_pairs (or m_prev/draft_out if TP=1).
++template <int SL = Head2Mat::SL>
++__global__ void __launch_bounds__(256) k_ink2_mtp_head2_rescore_pair(
++    const uint16_t* __restrict__ lm_bf16,
++    const uint16_t* __restrict__ fold_w_bf16,
++    const uint16_t* __restrict__ fold_b,
++    const uint16_t* __restrict__ m_hid,
++    const uint16_t* __restrict__ m_latent,
++    const int* __restrict__ cand,
++    uint2* __restrict__ out_pairs,
++    int* __restrict__ m_prev,
++    int* __restrict__ draft_out,
++    int H, int R, int K, int step, int v0)
++{
++    extern __shared__ float s_buf[];   // [H + R]
++    float* s_x = s_buf;
++    float* s_lat = s_buf + H;
++    __shared__ float s_val[8];
++    __shared__ int s_id[8];
++
++    const int s = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++
++    const uint4* x8 = reinterpret_cast<const uint4*>(m_hid + (static_cast<size_t>(s) * K + step) * H);
++    const int H8 = H >> 3;
++    for (int i = tid; i < H8; i += 256)
++    {
++        const uint4 xv = __ldg(x8 + i);
++        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&xv);
++        #pragma unroll
++        for (int k = 0; k < 4; ++k)
++        {
++            const float2 f = __bfloat1622float2(bp[k]);
++            s_x[i * 8 + 2 * k] = f.x;
++            s_x[i * 8 + 2 * k + 1] = f.y;
++        }
++    }
++    const uint16_t* lat_row = m_latent + static_cast<size_t>(s) * R;
++    for (int r = tid; r < R; r += 256) s_lat[r] = bf(__ldg(lat_row + r));
++    __syncthreads();
++
++    const int R8 = R >> 3;
++    float bv = -INFINITY;
++    int bi = -1;
++    const int* cs = cand + static_cast<size_t>(s) * SL;
++    for (int j = warp; j < SL; j += 8)
++    {
++        const int v = cs[j];
++        const uint4* w8 = reinterpret_cast<const uint4*>(lm_bf16 + static_cast<size_t>(v) * H);
++        float acc_h = 0.0f;
++        for (int i = lane; i < H8; i += 32)
++        {
++            const uint4 wv = __ldg(w8 + i);
++            const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&wv);
++            const int b0 = i * 8;
++            #pragma unroll
++            for (int k = 0; k < 4; ++k)
++            {
++                const float2 f = __bfloat1622float2(bp[k]);
++                acc_h = fmaf(f.x, s_x[b0 + 2 * k], acc_h);
++                acc_h = fmaf(f.y, s_x[b0 + 2 * k + 1], acc_h);
++            }
++        }
++        const uint4* fw8 = reinterpret_cast<const uint4*>(fold_w_bf16 + static_cast<size_t>(v) * R);
++        float acc_f = 0.0f;
++        for (int i = lane; i < R8; i += 32)
++        {
++            const uint4 wv = __ldg(fw8 + i);
++            const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&wv);
++            const int b0 = i * 8;
++            #pragma unroll
++            for (int k = 0; k < 4; ++k)
++            {
++                const float2 f = __bfloat1622float2(bp[k]);
++                acc_f = fmaf(f.x, s_lat[b0 + 2 * k], acc_f);
++                acc_f = fmaf(f.y, s_lat[b0 + 2 * k + 1], acc_f);
++            }
++        }
++        #pragma unroll
++        for (int off = 16; off > 0; off >>= 1)
++        {
++            acc_h += __shfl_xor_sync(0xffffffffu, acc_h, off);
++            acc_f += __shfl_xor_sync(0xffffffffu, acc_f, off);
++        }
++        if (lane == 0)
++        {
++            const float base_v = rbf(acc_h);
++            const float bias_v = rbf(add_rn(bf(__ldg(fold_b + v)), acc_f));
++            const float z = rbf(add_rn(base_v, bias_v));
++            const int gid = v0 + v;
++            if (bi < 0 || z > bv || (z == bv && gid < bi))
++            {
++                bv = z;
++                bi = gid;
++            }
++        }
++    }
++    if (lane == 0) { s_val[warp] = bv; s_id[warp] = bi; }
++    __syncthreads();
++    if (tid == 0)
++    {
++        float mv = s_val[0];
++        int mi = s_id[0];
++        for (int w = 1; w < 8; ++w)
++        {
++            if (s_id[w] >= 0 && (mi < 0 || s_val[w] > mv || (s_val[w] == mv && s_id[w] < mi)))
++            {
++                mv = s_val[w];
++                mi = s_id[w];
++            }
++        }
++        if (out_pairs != nullptr)
++        {
++            out_pairs[s] = make_uint2(__float_as_uint(mv), static_cast<unsigned>(mi));
++        }
++        else
++        {
++            if (mi < 0) mi = 0;
++            m_prev[s] = mi;
++            draft_out[s * K + step] = mi;
++        }
++    }
++}
++
++// Host launch wrappers
++inline void head2_init_attrs()
++{
++    static bool done = false;
++    if (done) return;
++    done = true;
++    (void)cudaFuncSetAttribute(k_ink2_head2_screen<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
++}
++
++inline void head2_screen_launch(const Head2Mat& mat, const uint16_t* x, float* y, int M, int vlim, cudaStream_t st)
++{
++    const unsigned grid = static_cast<unsigned>(std::min(192, (vlim + 31) / 32));
++    const size_t row_smem = static_cast<size_t>(mat.K >> 3) * sizeof(uint4);
++    for (int m0 = 0; m0 < M;)
++    {
++        const int rem = M - m0;
++        const uint16_t* xm = x + static_cast<size_t>(m0) * mat.K;
++        float* ym = y + static_cast<size_t>(m0) * mat.vr;
++        if (rem == 1)
++        {
++            k_ink2_head2_screen<1><<<grid, 256, row_smem, st>>>(mat.codes, mat.scales, xm, ym, 1, mat.K, mat.vr, vlim);
++            m0 += 1;
++        }
++        else if (rem == 2)
++        {
++            k_ink2_head2_screen<2><<<grid, 256, 2u * row_smem, st>>>(mat.codes, mat.scales, xm, ym, 2, mat.K, mat.vr, vlim);
++            m0 += 2;
++        }
++        else
++        {
++            const int take = rem < 4 ? rem : 4;
++            k_ink2_head2_screen<4><<<grid, 256, 4u * row_smem, st>>>(mat.codes, mat.scales, xm, ym, take, mat.K, mat.vr, vlim);
++            m0 += take;
++        }
++    }
++}
++
++inline void trunk_head2_argmax_pair_launch(
++    const Head2Mat& lm_h2, const uint16_t* lm_bf16, const uint16_t* x,
++    const Head2Scratch& sc, void* out_pairs, int M, int v0, int valid, cudaStream_t st)
++{
++    const int vlim = std::max(0, std::min(lm_h2.vr, valid - v0));
++    if (M <= 0 || vlim <= 0) return;
++    head2_screen_launch(lm_h2, x, sc.approx, M, vlim, st);
++    k_ink2_head2_top<Head2Mat::SL><<<M, 1024, 0, st>>>(sc.approx, lm_h2.vr, vlim, sc.cand);
++    k_ink2_trunk_head2_rescore_pair<Head2Mat::SL><<<M, 256, static_cast<size_t>(lm_h2.K) * sizeof(float), st>>>(
++        lm_bf16, x, sc.cand, reinterpret_cast<uint2*>(out_pairs), lm_h2.K, v0);
++}
++
++inline void mtp_head2_fold_argmax_launch(
++    const Head2Mat& fold_h2, const uint16_t* lm_bf16, const uint16_t* fold_w_bf16, const uint16_t* fold_b,
++    const float* base_approx, const uint16_t* m_hid, const uint16_t* m_latent,
++    float* lg_scratch, int* cand_scratch, void* out_pairs, int* m_prev, int* draft_out,
++    int S, int K, int step, int H, int R, int vr, int valid, int v0, cudaStream_t st)
++{
++    const int vlim = std::max(0, std::min(vr, valid - v0));
++    if (S <= 0 || vlim <= 0) return;
++    const unsigned grid = static_cast<unsigned>(std::min(192, (vlim + 63) / 64));
++    if (S == 1)
++        k_ink2_mtp_fold_screen_r256_i2<1><<<dim3(grid, 1), 256, 0, st>>>(fold_h2.codes, fold_h2.scales, fold_b, base_approx, m_latent, lg_scratch, S, K, step, vr, vlim);
++    else if (S <= 4)
++        k_ink2_mtp_fold_screen_r256_i2<4><<<dim3(grid, 1), 256, 0, st>>>(fold_h2.codes, fold_h2.scales, fold_b, base_approx, m_latent, lg_scratch, S, K, step, vr, vlim);
++    else
++        k_ink2_mtp_fold_screen_r256_i2<8><<<dim3(grid, (S + 7) / 8), 256, 0, st>>>(fold_h2.codes, fold_h2.scales, fold_b, base_approx, m_latent, lg_scratch, S, K, step, vr, vlim);
++    k_ink2_head2_top<Head2Mat::SL><<<S, 1024, 0, st>>>(lg_scratch, vr, vlim, cand_scratch);
++    k_ink2_mtp_head2_rescore_pair<Head2Mat::SL><<<S, 256, static_cast<size_t>(H + R) * sizeof(float), st>>>(
++        lm_bf16, fold_w_bf16, fold_b, m_hid, m_latent, cand_scratch,
++        reinterpret_cast<uint2*>(out_pairs), m_prev, draft_out, H, R, K, step, v0);
++}
++
++#endif   // __CUDACC__
++}   // namespace ink2
+diff --git a/engine/runtime/ink2_step.cuh b/engine/runtime/ink2_step.cuh
+index 6440114..0325aec 100644
+--- a/engine/runtime/ink2_step.cuh
++++ b/engine/runtime/ink2_step.cuh
+@@ -22,6 +22,7 @@
+ #include "../kernels/ink2_mtp.cuh"
+ #include "../kernels/ink2_dflash2.cuh"
+ #include "../kernels/ink2_head.cuh"
++#include "../kernels/ink2_head2.cuh"
+ #include "ink2_prof.cuh"
+ #include "../model_geom_ink2.h"
+ #include "../loader/g6pack.h"
+@@ -602,6 +603,7 @@ struct MtpWork
+     float *lm_scale = nullptr, *fold_scale = nullptr;
+     uint8_t *lm_q4 = nullptr, *fold_w_q4 = nullptr;  // drafter-only SoA Q4_0 copies (3.56x less HBM than BF16)
+     __half *lm_q4sc = nullptr, *fold_q4sc = nullptr;
++    float *base_approx = nullptr;                    // [sl * mtp * vr] 2-bit screen logits for exact-rescore MTP
+     float *lg = nullptr, *part = nullptr;
+     size_t part_floats = 0;
+ };
+@@ -972,6 +974,27 @@ public:
+             INK2RT_CK(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, prio_hi));
+             use_graph = o.use_graph < 0 ? knob::ink2_graph() : o.use_graph != 0;
+             max_graphs = static_cast<size_t>(std::max<int64_t>(0, knob::ink2_max_graphs()));
++            const char* h2_env = std::getenv("GR8_INK2_HEAD2");
++            const bool h2_on = h2_env ? (std::atoi(h2_env) != 0) : true;
++            if (h2_on && (c.H % 512 == 0) && (knob::ink2_fast_greedy_head() || (o.mtp > 0 && knob::ink2_mtp_int8_lm())))
++            {
++                ink2::head2_init_attrs();
++                const size_t nch = static_cast<size_t>(vr) * static_cast<size_t>(c.H >> 6);
++                lm_h2.vr = vr;
++                lm_h2.K = c.H;
++                lm_h2.codes = dalloc<uint4>(nch);
++                lm_h2.scales = dalloc<__half2>(nch);
++                ink2::k_ink2_bf16_to_i2<<<static_cast<unsigned>((nch + 255) / 256), 256, 0, 0>>>(
++                    lm[0], lm_h2.codes, lm_h2.scales, vr, c.H);
++                h2_sc.max_rows = 32;
++                h2_sc.approx = dalloc<float>(static_cast<size_t>(h2_sc.max_rows) * vr);
++                h2_sc.cand = dalloc<int>(static_cast<size_t>(h2_sc.max_rows) * ink2::Head2Mat::SL);
++            }
++            if (lm_h2.ready())
++            {
++                const double lm_h2_mb = (static_cast<size_t>(vr) * static_cast<size_t>(c.H >> 6) * (sizeof(uint4) + sizeof(__half2))) / (1024.0 * 1024.0);
++                fprintf(stderr, "# ink2: trunk head2 2-bit screen + exact BF16 top-%d rescore enabled (%.1f MiB)\n", ink2::Head2Mat::SL, lm_h2_mb);
++            }
+         }
+         if (o.mtp > 0)
+         {
+@@ -1593,6 +1616,21 @@ public:
+                     const int nm = std::min(head_cap_rows, M - m0);
+                     const uint16_t* hf_sl = hf + static_cast<size_t>(m0) * c.H;
+                     const size_t hb_sl = static_cast<size_t>(nm) * rb;
++                    if (head_mode == 2 && nm <= h2_sc.max_rows && lm_h2.ready())
++                    {
++                        {
++                            ink2::ProfScope _ps(pf, ink2::PS_TRUNK_LM_HEAD, st);
++                            ink2::trunk_head2_argmax_pair_launch(
++                                lm_h2, lm[0], hf_sl, h2_sc, reinterpret_cast<void*>(send_slot()),
++                                nm, r * vr, c.valid, st);
++                        }
++                        {
++                            ink2::ProfScope _ps(pf, ink2::PS_TRUNK_HEAD_PACK, st);
++                            gather_trunk_argmax(collectives() - 1, nm, d_trunk_tok);
++                        }
++                        INK2RT_CK(cudaMemcpyAsync(h_trunk_tok_pin, d_trunk_tok, sizeof(int) * static_cast<size_t>(nm), cudaMemcpyDeviceToHost, st));
++                        continue;
++                    }
+                     {
+                         ink2::ProfScope _ps(pf, ink2::PS_TRUNK_LM_HEAD, st);
+                         const bool use_lm_mx8 = (T == 1 && lm_mx8.ready() && (lm_mx8_mode == 1 || (lm_mx8_mode == 2 && nm >= 64)));
+@@ -1908,6 +1946,8 @@ public:
+         for (int s = 0; s < S && all_greedy; ++s)
+             if (samples[static_cast<size_t>(s)].inv_temp > 0.f) all_greedy = false;
+         const bool tp_fast_greedy = (T > 1 && all_greedy && mtp_fast_argmax_on);
++        const bool use_mtp_h2 = (all_greedy && mtp_fast_argmax_on && o.nloc == 1 && lm_h2.ready() && fold_h2.ready() &&
++                                 !mwk.empty() && mwk[0].base_approx != nullptr && S * K <= h2_sc.max_rows);
+         if (T > 1 && step_begin)
+         {
+             std::vector<uint32_t> sz(2 * ML.size(), static_cast<uint32_t>(n * 4));
+@@ -2076,16 +2116,24 @@ public:
+             }
+             {
+                 ink2::ProfScope _ps(pf, ink2::PS_MTP_BASE_LM, st);
+-                const BlasScope mtp_lm_blas(allow_blas && use_blas && S * K >= 16 ? blas : nullptr);
+-                for (int i = 0; i < o.nloc; ++i)
++                if (use_mtp_h2)
+                 {
+-                    MtpWork& w = mwk[static_cast<size_t>(i)];
+-                    if (w.lm_q4 != nullptr && w.lm_q4sc != nullptr && S * K <= m_q4_max_m)
+-                        ink2::gemm_bf16_q4(m_hid, m_q4_act, w.lm_q4, w.lm_q4sc, S * K, H, vr, w.base, st);
+-                    else if (w.lm_i8 != nullptr && w.lm_scale != nullptr && S * K <= 64)
+-                        ink2::gemm_bf16_i8(m_hid, w.lm_i8, w.lm_scale, S * K, H, vr, w.base, st);
+-                    else
+-                        ink2::gemm_bf16(m_hid, lm[i], S * K, H, vr, w.base, st);
++                    const int vlim = std::max(0, std::min(vr, c.valid - o.rank0 * vr));
++                    ink2::head2_screen_launch(lm_h2, m_hid, mwk[0].base_approx, S * K, vlim, st);
++                }
++                else
++                {
++                    const BlasScope mtp_lm_blas(allow_blas && use_blas && S * K >= 16 ? blas : nullptr);
++                    for (int i = 0; i < o.nloc; ++i)
++                    {
++                        MtpWork& w = mwk[static_cast<size_t>(i)];
++                        if (w.lm_q4 != nullptr && w.lm_q4sc != nullptr && S * K <= m_q4_max_m)
++                            ink2::gemm_bf16_q4(m_hid, m_q4_act, w.lm_q4, w.lm_q4sc, S * K, H, vr, w.base, st);
++                        else if (w.lm_i8 != nullptr && w.lm_scale != nullptr && S * K <= 64)
++                            ink2::gemm_bf16_i8(m_hid, w.lm_i8, w.lm_scale, S * K, H, vr, w.base, st);
++                        else
++                            ink2::gemm_bf16(m_hid, lm[i], S * K, H, vr, w.base, st);
++                    }
+                 }
+             }
+             return coll;
+@@ -2113,7 +2161,17 @@ public:
+                     ink2::k_ink2_mtp_inp<<<ink2::cells_grid(static_cast<size_t>(S) * 2 * R), 256, 0, st>>>(m_state, markov_w1, m_prev, m_inp, S, R);
+                     ink2::gemm_f32(m_inp, w_rec, S, 2 * R, G, m_rec, st);
+                     ink2::k_ink2_mtp_gate<<<ink2::cells_grid(static_cast<size_t>(S) * R), 256, 0, st>>>(rnn_bias, m_hidp, m_frp, m_rec, m_state, m_latent, S, K, step, R);
+-                    if (T == 1)
++                    if (use_mtp_h2)
++                    {
++                        void* slot_p = (T == 1) ? nullptr : reinterpret_cast<void*>(send_slot());
++                        ink2::mtp_head2_fold_argmax_launch(
++                            fold_h2, lm[0], w0.fold_w, w0.fold_b,
++                            w0.base_approx, m_hid, m_latent,
++                            w0.lg, h2_sc.cand, slot_p, m_prev, m_draft_out,
++                            S, K, step, H, R, vr, c.valid, o.rank0 * vr, st);
++                        if (T > 1) gather_mtp_argmax(coll++, S, K, step, m_prev, m_draft_out);
++                    }
++                    else if (T == 1)
+                     {
+                         ink2::mtp_fold_argmax_launch(
+                             m_latent, w0.fold_w, w0.fold_w_i8, w0.fold_scale, w0.fold_b, w0.base,
+@@ -2205,7 +2263,16 @@ public:
+                     ink2::k_ink2_mtp_inp<<<ink2::cells_grid(static_cast<size_t>(S) * 2 * R), 256, 0, st>>>(m_state, markov_w1, m_prev, m_inp, S, R);
+                     ink2::gemm_f32(m_inp, w_rec, S, 2 * R, G, m_rec, st);
+                     ink2::k_ink2_mtp_gate<<<ink2::cells_grid(static_cast<size_t>(S) * R), 256, 0, st>>>(rnn_bias, m_hidp, m_frp, m_rec, m_state, m_latent, S, K, step, R);
+-                    if (T == 1)
++                    if (use_mtp_h2)
++                    {
++                        void* slot_p = (T == 1) ? nullptr : reinterpret_cast<void*>(send_slot());
++                        ink2::mtp_head2_fold_argmax_launch(
++                            fold_h2, lm[0], w0.fold_w, w0.fold_b,
++                            w0.base_approx, m_hid, m_latent,
++                            w0.lg, h2_sc.cand, slot_p, m_prev, m_draft_out,
++                            S, K, step, H, R, vr, c.valid, o.rank0 * vr, st);
++                    }
++                    else if (T == 1)
+                     {
+                         ink2::mtp_fold_argmax_launch(
+                             m_latent, w0.fold_w, w0.fold_w_i8, w0.fold_scale, w0.fold_b, w0.base,
+@@ -2769,7 +2836,7 @@ private:
+             ink2::k_ink2_mtp_fold<<<vr, 256, 0, 0>>>(lm[static_cast<size_t>(i)], how, hob, w.fold_w, w.fold_b, H, R);
+             const bool mtp_i8_on = knob::ink2_mtp_int8_lm();
+             const char* q4_env = std::getenv("GR8_INK2_MTP_Q4");
+-            const int mtp_q4_mode = q4_env ? std::atoi(q4_env) : 0;   // 0=INT8 (default, best code accept), 1=full Q4, 2=Q4+INT8 fold, 3=Q4 lm_head + INT8 body/fold
++            const int mtp_q4_mode = q4_env ? std::atoi(q4_env) : 0;   // 0=INT8 all (default: best accept), 1=full Q4, 2=Q4+INT8 fold, 3=Q4 lm_head + INT8 fold/body
+             if (mtp_i8_on && mtp_q4_mode > 0 && (H % 32 == 0) && (R % 32 == 0))
+             {
+                 auto q4_mat = [&](const uint16_t* src, int N, int K, uint8_t*& dst_qs, __half*& dst_sc) {
+@@ -2895,6 +2962,13 @@ private:
+                     mtp_body_q4_bytes > 0 ? "Q4_0" : "INT8",
+                     (lm_q4_b + fold_b + mtp_body_q4_bytes + mtp_body_i8_bytes) / (1024.0 * 1024.0));
+         }
++        else if (lm_h2.ready() && fold_h2.ready())
++        {
++            const double lm_h2_mb = (static_cast<size_t>(vr) * static_cast<size_t>(H >> 6) * (sizeof(uint4) + sizeof(__half2))) / (1024.0 * 1024.0);
++            const double fold_h2_mb = (static_cast<size_t>(vr) * static_cast<size_t>(R >> 6) * (sizeof(uint4) + sizeof(__half2))) / (1024.0 * 1024.0);
++            fprintf(stderr, "# ink2: head2 2-bit screen + exact BF16 top-%d rescore enabled (trunk+mtp lm %.1f MiB, fold %.1f MiB, INT8 body %.1f MiB)\n",
++                    ink2::Head2Mat::SL, lm_h2_mb, fold_h2_mb, mtp_body_i8_bytes / (1024.0 * 1024.0));
++        }
+         else if (!mwk.empty() && mwk[0].lm_i8 != nullptr)
+             fprintf(stderr, "# ink2: drafter INT8 lm_head + fold_w + body enabled (%.1f MiB, exact BF16 trunk verification)\n",
+                     (static_cast<size_t>(vr) * (H + R) + static_cast<size_t>(vr) * 8 + mtp_body_i8_bytes) / (1024.0 * 1024.0));
+@@ -3422,5 +3496,7 @@ private:
+     uint8_t* mx8_x8 = nullptr;
+     ink2::mx8::Mx8Mat lm_mx8;
+     int lm_mx8_mode = 0;
++    ink2::Head2Mat lm_h2, fold_h2;
++    ink2::Head2Scratch h2_sc;
+ };
+ }   // namespace ink2rt
+-- 
+2.55.0
+

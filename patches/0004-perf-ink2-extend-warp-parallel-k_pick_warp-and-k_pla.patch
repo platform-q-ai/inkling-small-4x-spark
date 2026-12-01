@@ -1,0 +1,243 @@
+From ac617d29b149e5d1df41ec478ac4a77652424f0f Mon Sep 17 00:00:00 2001
+From: Platform Q AI <noreply@platformq.ai>
+Date: Tue, 1 Dec 2026 18:22:14 +0000
+Subject: [PATCH 04/10] perf(ink2): extend warp-parallel k_pick_warp and
+ k_plan_fast to NE<=512 (Inkling-2-Small NE=384)
+
+---
+ engine/kernels/ink2_router.cuh | 180 +++++++++++++++++++++++++++++++--
+ 1 file changed, 172 insertions(+), 8 deletions(-)
+
+diff --git a/engine/kernels/ink2_router.cuh b/engine/kernels/ink2_router.cuh
+index e46cd9e..b5463b3 100644
+--- a/engine/kernels/ink2_router.cuh
++++ b/engine/kernels/ink2_router.cuh
+@@ -389,10 +389,10 @@ __global__ void __launch_bounds__(128) k_pick(const float* score, const float* b
+     if (m < M) route_pick(score + static_cast<size_t>(m) * NE, bias, NE, TK, route_scale, idx + m * TK, wt + m * TK);
+ }
+ 
+-// Warp-parallel top-TK router pick: 1 warp per token, 4 warps/CTA (or 1 warp/CTA for small M).
++// Warp-parallel top-TK router pick: 1 warp per token, WPC warps/CTA.
+ // 100% bit-for-bit identical to route_pick (exact tie-breaking to lowest e, exact k=0..TK-1 sum order).
+-// Supports NE <= 256 (NE = 128 -> 4 experts per lane in registers).
+-template <int WPC>
++// Supports NE <= 32 * MAX_PER_LANE (MAX_PER_LANE=8 -> NE<=256, MAX_PER_LANE=16 -> NE<=512).
++template <int WPC, int MAX_PER_LANE = 8>
+ __global__ void __launch_bounds__(WPC * 32) k_pick_warp(const float* __restrict__ score, const float* __restrict__ bias,
+                                                         int M, int NE, int TK, float route_scale,
+                                                         int* __restrict__ idx, float* __restrict__ wt)
+@@ -401,11 +401,11 @@ __global__ void __launch_bounds__(WPC * 32) k_pick_warp(const float* __restrict_
+     const int m = blockIdx.x * WPC + warp;
+     if (m >= M) return;
+     const float* sc_row = score + static_cast<size_t>(m) * NE;
+-    float sc[8], ky[8];
++    float sc[MAX_PER_LANE], ky[MAX_PER_LANE];
+     unsigned used = 0u;
+     const int n_per_lane = (NE + 31) >> 5;
+     #pragma unroll
+-    for (int i = 0; i < 8; ++i)
++    for (int i = 0; i < MAX_PER_LANE; ++i)
+     {
+         const int e = lane + i * 32;
+         if (i < n_per_lane && e < NE)
+@@ -431,7 +431,7 @@ __global__ void __launch_bounds__(WPC * 32) k_pick_warp(const float* __restrict_
+         float bk = -INFINITY, bs = 0.0f;
+         int bi = -1;
+         #pragma unroll
+-        for (int i = 0; i < 8; ++i)
++        for (int i = 0; i < MAX_PER_LANE; ++i)
+         {
+             if (i < n_per_lane && ((used >> i) & 1u) == 0u)
+             {
+@@ -637,6 +637,164 @@ __global__ void __launch_bounds__(256) k_plan_fast(Plan p, const int* __restrict
+     }
+ }
+ 
++// Warp-parallel exact-order plan builder for NE <= 512 (e.g., Inkling-2-Small NE=384): 256 threads (8 warps),
++// zero atomics, __match_any_sync bucket counts + 16-warp-chunk parallel prefix sum + exact ascending (m, k) scatter.
++// 100% bit-for-bit identical to plan_ref / k_plan across all M = 1..8192.
++__global__ void __launch_bounds__(256) k_plan_fast_512(Plan p, const int* __restrict__ idx, const float* __restrict__ wt, int M, int TK, int NE)
++{
++    __shared__ int s_wcnt[8][512];
++    __shared__ int s_cnt[512];
++    __shared__ int s_tile0[512];
++    __shared__ int s_last[512];
++    __shared__ int s_wsum_s[16];
++    __shared__ int s_wsum_t[16];
++
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int N = M * TK;
++
++    for (int i = tid; i < 8 * 512; i += 256) (&s_wcnt[0][0])[i] = 0;
++    __syncthreads();
++
++    const int c0 = (N * warp) >> 3;
++    const int c1 = (N * (warp + 1)) >> 3;
++
++    // Pass 1: count occurrences of each expert inside warp's contiguous chunk
++    for (int base = c0; base < c1; base += 32)
++    {
++        const int i = base + lane;
++        const bool valid = (i < c1);
++        const unsigned active = __ballot_sync(0xffffffffu, valid);
++        if (valid)
++        {
++            const int e = idx[i];
++            const unsigned m = __match_any_sync(active, e);
++            if (lane == (__ffs(m) - 1)) s_wcnt[warp][e] += __popc(m);
++        }
++    }
++    __syncthreads();
++
++    // Exclusive prefix-sum across 8 warps per expert
++    for (int e = tid; e < NE; e += 256)
++    {
++        int sum = 0;
++        #pragma unroll
++        for (int w = 0; w < 8; ++w)
++        {
++            const int c = s_wcnt[w][e];
++            s_wcnt[w][e] = sum;
++            sum += c;
++        }
++        s_cnt[e] = sum;
++    }
++    __syncthreads();
++
++    // Parallel warp prefix-sum across experts 0..511 in two 256-expert halves (16 chunks of 32)
++    int ps[2], pt[2], has_a[2], nt_a[2], cnt_a[2];
++    #pragma unroll
++    for (int h = 0; h < 2; ++h)
++    {
++        const int e = h * 256 + tid;
++        const int cnt = (e < NE) ? s_cnt[e] : 0;
++        const int has = cnt > 0 ? 1 : 0;
++        const int nt = cnt > 0 ? ((cnt + 7) >> 3) : 0;
++        cnt_a[h] = cnt;
++        has_a[h] = has;
++        nt_a[h] = nt;
++        int s = has, t = nt;
++        #pragma unroll
++        for (int off = 1; off < 32; off <<= 1)
++        {
++            const int os = __shfl_up_sync(0xffffffffu, s, off);
++            const int ot = __shfl_up_sync(0xffffffffu, t, off);
++            if (lane >= off) { s += os; t += ot; }
++        }
++        ps[h] = s;
++        pt[h] = t;
++        if (lane == 31)
++        {
++            s_wsum_s[h * 8 + warp] = s;
++            s_wsum_t[h * 8 + warp] = t;
++        }
++    }
++    __syncthreads();
++
++    #pragma unroll
++    for (int h = 0; h < 2; ++h)
++    {
++        const int e = h * 256 + tid;
++        if (e < NE)
++        {
++            int base_s = 0, base_t = 0;
++            const int cw = h * 8 + warp;
++            for (int w = 0; w < cw; ++w) { base_s += s_wsum_s[w]; base_t += s_wsum_t[w]; }
++            const int slot_e = base_s + ps[h] - has_a[h];
++            const int tile0_e = base_t + pt[h] - nt_a[h];
++            s_tile0[e] = tile0_e;
++            if (cnt_a[h] > 0)
++            {
++                p.slot_expert[slot_e] = e;
++                p.slot_tile0[slot_e] = tile0_e;
++                p.slot_nt[slot_e] = nt_a[h];
++                for (int j = 0; j < nt_a[h]; ++j)
++                {
++                    p.tile_expert[tile0_e + j] = e;
++                    p.tile_mask[tile0_e + j] = (j + 1 < nt_a[h]) ? 0xff : ((1 << (cnt_a[h] - 8 * (nt_a[h] - 1))) - 1);
++                }
++            }
++            if (e == NE - 1)
++            {
++                p.counts[0] = slot_e + has_a[h];
++                p.counts[1] = tile0_e + nt_a[h];
++            }
++        }
++    }
++    __syncthreads();
++
++    // Pass 2: scatter in exact ascending (m, k) order
++    for (int base = c0; base < c1; base += 32)
++    {
++        const int i = base + lane;
++        const bool valid = (i < c1);
++        const unsigned active = __ballot_sync(0xffffffffu, valid);
++        if (valid)
++        {
++            const int e = idx[i];
++            const unsigned m = __match_any_sync(active, e);
++            const int r = __popc(m & ((1u << lane) - 1));
++            const int base_pos = s_wcnt[warp][e];
++            __syncwarp(active);
++            if (lane == (__ffs(m) - 1)) s_wcnt[warp][e] = base_pos + __popc(m);
++            const int pos = base_pos + r;
++            const int tile = s_tile0[e] + (pos >> 3);
++            const int col = pos & 7;
++            const int tok_m = i / TK;
++            p.tile_tok[tile * 8 + col] = tok_m;
++            p.tile_w[tile * 8 + col] = wt[i];
++            p.tok_slot[i] = tile;
++            p.tok_col[i] = col;
++            if (pos == s_cnt[e] - 1) s_last[e] = tok_m;
++        }
++    }
++    __syncthreads();
++
++    // Dead-column padding for partial final tiles (exact match to plan_place)
++    for (int e = tid; e < NE; e += 256)
++    {
++        const int cnt = s_cnt[e];
++        if (cnt > 0)
++        {
++            const int nt = (cnt + 7) >> 3;
++            const int t0 = s_tile0[e];
++            const int last = s_last[e];
++            for (int pos = cnt; pos < nt * 8; ++pos)
++            {
++                p.tile_tok[t0 * 8 + pos] = last;
++                p.tile_w[t0 * 8 + pos] = 0.0f;
++            }
++        }
++    }
++}
++
+ inline void route_check(int M, int H, int NE, int TK)
+ {
+     if (M < 1 || H % 16 || NE % 16 || NE < 16 || NE > MAX_NE || TK < 1 || TK > MAX_TK || TK > NE)
+@@ -651,6 +809,7 @@ inline bool& fast_router_enabled()
+ inline void plan(const Plan& p, const int* idx, const float* wt, int M, int NE, int TK, cudaStream_t st)
+ {
+     if (fast_router_enabled() && NE <= 128) k_plan_fast<<<1, 256, 0, st>>>(p, idx, wt, M, TK, NE);
++    else if (fast_router_enabled() && NE <= 512) k_plan_fast_512<<<1, 256, 0, st>>>(p, idx, wt, M, TK, NE);
+     else k_plan<<<1, NE, 0, st>>>(p, idx, wt, M, TK, NE);
+ }
+ // x [M][H] BF16 -> score [M][NE], idx / wt [M][TK], and the plan.
+@@ -685,8 +844,13 @@ inline void route(const uint16_t* x, const uint16_t* gate_w, const float* bias,
+         }
+         if (NE <= 256)
+         {
+-            if (M <= 16) k_pick_warp<1><<<M, 32, 0, st>>>(score, bias, M, NE, TK, route_scale, idx, wt);
+-            else k_pick_warp<4><<<(M + 3) / 4, 128, 0, st>>>(score, bias, M, NE, TK, route_scale, idx, wt);
++            if (M <= 16) k_pick_warp<1, 8><<<M, 32, 0, st>>>(score, bias, M, NE, TK, route_scale, idx, wt);
++            else k_pick_warp<4, 8><<<(M + 3) / 4, 128, 0, st>>>(score, bias, M, NE, TK, route_scale, idx, wt);
++        }
++        else if (NE <= 512)
++        {
++            if (M <= 16) k_pick_warp<1, 16><<<M, 32, 0, st>>>(score, bias, M, NE, TK, route_scale, idx, wt);
++            else k_pick_warp<4, 16><<<(M + 3) / 4, 128, 0, st>>>(score, bias, M, NE, TK, route_scale, idx, wt);
+         }
+         else k_pick<<<(M + 127) / 128, 128, 0, st>>>(score, bias, M, NE, TK, route_scale, idx, wt);
+         plan(p, idx, wt, M, NE, TK, st);
+-- 
+2.55.0
+

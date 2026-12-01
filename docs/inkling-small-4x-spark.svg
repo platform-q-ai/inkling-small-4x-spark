@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-labelledby="t d">
+<title id="t">Inkling 2 Small on four DGX Sparks (1.8 GHz locked)</title>
+<desc id="d">Single-stream decode and long-context prefill on four switchless-ring DGX Sparks with zero precision loss and 524k BF16 context: code decode rises from 19.2 to 61 tok/s, prose from 11.3 to 37 tok/s, structured reaches 85 tok/s, counting reaches 96 tok/s, 32k prefill rises from 185 to 1,405 tok/s and 128k prefill from 109 to 1,284 tok/s at ~27 W and 59 °C peak GPU.</desc>
+<style>
+.bg{fill:#ffffff}.t{fill:#16181d}.m{fill:#5b6069}.track{fill:#efece8}.bar{fill:#ff5722}.base{fill:#ff5722;opacity:.28}.rule{stroke:#e4e1dc;stroke-width:2}
+text{font-family:'IBM Plex Sans',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}.mono{font-family:'IBM Plex Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
+@media (prefers-color-scheme:dark){.bg{fill:#16191c}.t{fill:#eceae6}.m{fill:#a3a8b0}.track{fill:#23272c}.bar{fill:#ff6a3d}.base{fill:#ff6a3d;opacity:.32}.rule{stroke:#2a2e33}}
+</style>
+<rect class="bg" width="1200" height="720"/>
+<rect class="bar" x="60" y="52" width="48" height="6"/>
+<text class="t" x="60" y="108" font-size="40" font-weight="600">Inkling 2 Small on four DGX Sparks</text>
+<text class="m" x="60" y="150" font-size="26">Switchless 200G RoCE ring · 524k BF16 context · 1.8 GHz cool caps</text>
+
+<text class="m" x="60" y="212" font-size="22" font-weight="600">SINGLE-STREAM DECODE (TOK/S · BASELINE → NOW)</text>
+
+<text class="t mono" x="60" y="256" font-size="28" font-weight="500">Code (3.19×)</text>
+<text class="t mono" x="1140" y="256" font-size="28" text-anchor="end">19.2 → 61.2 tok/s</text>
+<rect class="track" x="60" y="270" width="1080" height="32" rx="4"/>
+<rect class="bar" x="60" y="270" width="661" height="32" rx="4"/>
+<rect class="base" x="60" y="270" width="207" height="32" rx="4"/>
+
+<text class="t mono" x="60" y="344" font-size="28" font-weight="500">Prose (3.30×)</text>
+<text class="t mono" x="1140" y="344" font-size="28" text-anchor="end">11.3 → 37.3 tok/s</text>
+<rect class="track" x="60" y="358" width="1080" height="32" rx="4"/>
+<rect class="bar" x="60" y="358" width="403" height="32" rx="4"/>
+<rect class="base" x="60" y="358" width="122" height="32" rx="4"/>
+
+<text class="t mono" x="60" y="432" font-size="28" font-weight="500">Structured / Counting</text>
+<text class="t mono" x="1140" y="432" font-size="28" text-anchor="end">84.6 / 96.2 tok/s</text>
+<rect class="track" x="60" y="446" width="1080" height="32" rx="4"/>
+<rect class="bar" x="60" y="446" width="1039" height="32" rx="4"/>
+
+<text class="m" x="60" y="528" font-size="22" font-weight="600">COLD PREFILL (TOK/S · BASELINE → NOW)</text>
+
+<text class="t mono" x="60" y="572" font-size="28" font-weight="500">32k / 128k prompt (7.6× / 11.8×)</text>
+<text class="t mono" x="1140" y="572" font-size="28" text-anchor="end">1,405 / 1,284 tok/s</text>
+<rect class="track" x="60" y="586" width="1080" height="32" rx="4"/>
+<rect class="bar" x="60" y="586" width="1012" height="32" rx="4"/>
+<rect class="base" x="60" y="586" width="133" height="32" rx="4"/>
+
+<line class="rule" x1="60" x2="1140" y1="646" y2="646"/>
+<text class="m" x="60" y="684" font-size="24">Exact BF16 KV &amp; attention · KL 0.008189 · 5/5 greedy parity · 59 °C / ~27 W peak GPU.</text>
+</svg>

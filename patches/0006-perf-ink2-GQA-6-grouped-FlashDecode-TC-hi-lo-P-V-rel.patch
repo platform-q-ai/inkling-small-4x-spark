@@ -1,0 +1,645 @@
+From 788d07a9b7fae96ff0772dee421c46bbd4f720b3 Mon Sep 17 00:00:00 2001
+From: Platform Q AI <noreply@platformq.ai>
+Date: Tue, 1 Dec 2026 19:33:23 +0000
+Subject: [PATCH 06/10] perf(ink2): GQA=6 grouped FlashDecode TC (hi+lo P@V),
+ rel_proj_t on TP>1, GQA=6 grouped MTP attn, TP>1 INT8 MTP body & device-side
+ greedy MTP argmax, pinned host buffers
+
+---
+ engine/attn/ink2_attn.cuh          |   4 +-
+ engine/attn/ink2_attn_dec_fast.cuh |  13 ++-
+ engine/kernels/ink2_fabric.cuh     |  64 +++++++++++++
+ engine/kernels/ink2_mtp.cuh        | 142 +++++++++++++++++++++++++----
+ engine/runtime/ink2_m4.cu          |   5 +
+ engine/runtime/ink2_step.cuh       | 103 ++++++++++++++++-----
+ 6 files changed, 285 insertions(+), 46 deletions(-)
+
+diff --git a/engine/attn/ink2_attn.cuh b/engine/attn/ink2_attn.cuh
+index c3110aa..369a06b 100644
+--- a/engine/attn/ink2_attn.cuh
++++ b/engine/attn/ink2_attn.cuh
+@@ -1350,9 +1350,9 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
+     const bool use_tc = tc && hd == TC_HD && g.rel_dim == TC_RD && g.gqa <= TC_MAX_GQ;
+     const bool fast_dec_attn = dec_fast_attn_enabled();
+     const int eff_glob_span = attn_effective_glob_span(span, max_pos);
+-    const bool grp_tc_dec = dec_grp_tc_enabled() && attn_sm80_supported() && hd == ATTN_MAX_HD && g.rel_dim == TC_RD && max_gq <= 3 &&
++    const bool grp_tc_dec = dec_grp_tc_enabled() && attn_sm80_supported() && hd == ATTN_MAX_HD && g.rel_dim == TC_RD && max_gq <= 6 &&
+                             (!g.global || (eff_glob_span % KV_PAGE_TOKENS) == 0);
+-    const int eff_grp_r = std::max(1, std::min(8, dec_grp_rows));
++    const int eff_grp_r = std::max(1, std::min(dec_grp_rows, 24 / max_gq));
+     const uint16_t* rpt = mx8_w ? mx8_w->rel_proj_t : nullptr;
+     const bool local_single_split = !g.global && !use_tc && grp_tc_dec && ((M + eff_grp_r - 1) / eff_grp_r) * g.nh_kv >= 48;
+     const int use_span = g.global ? eff_glob_span : attn_effective_local_span(g.window, local_single_split);
+diff --git a/engine/attn/ink2_attn_dec_fast.cuh b/engine/attn/ink2_attn_dec_fast.cuh
+index 40f601f..885971e 100644
+--- a/engine/attn/ink2_attn_dec_fast.cuh
++++ b/engine/attn/ink2_attn_dec_fast.cuh
+@@ -648,7 +648,7 @@ __global__ void __launch_bounds__(ACT, 2) k_ink2_attn_dec_grp_tc(AttnCoreArgs a,
+                 for (int kk_p = 0; kk_p < 2; ++kk_p)
+                 {
+                     if (kk_p * 2 >= nj) break;
+-                    uint32_t hi[4];
++                    uint32_t hi[4], lw[4];
+                     #pragma unroll
+                     for (int half = 0; half < 2; ++half)
+                     {
+@@ -659,10 +659,15 @@ __global__ void __launch_bounds__(ACT, 2) k_ink2_attn_dec_grp_tc(AttnCoreArgs a,
+                         const float p3 = (c[3] > -INFINITY) ? attn_fast_exp2((c[3] - mb) * LOG2E) : 0.0f;
+                         la += p0 + p1;
+                         lb += p2 + p3;
+-                        const __nv_bfloat162 b01 = __floats2bfloat162_rn(p0, p1);
+-                        const __nv_bfloat162 b23 = __floats2bfloat162_rn(p2, p3);
++                        const float h0 = rbf(p0), h1 = rbf(p1), h2 = rbf(p2), h3 = rbf(p3);
++                        const __nv_bfloat162 b01 = __floats2bfloat162_rn(h0, h1);
++                        const __nv_bfloat162 b23 = __floats2bfloat162_rn(h2, h3);
++                        const __nv_bfloat162 w01 = __floats2bfloat162_rn(p0 - h0, p1 - h1);
++                        const __nv_bfloat162 w23 = __floats2bfloat162_rn(p2 - h2, p3 - h3);
+                         hi[half * 2]     = *reinterpret_cast<const uint32_t*>(&b01);
+                         hi[half * 2 + 1] = *reinterpret_cast<const uint32_t*>(&b23);
++                        lw[half * 2]     = *reinterpret_cast<const uint32_t*>(&w01);
++                        lw[half * 2 + 1] = *reinterpret_cast<const uint32_t*>(&w23);
+                     }
+                     const int vr = k_sub0 + kk_p * 16 + (mat & 1) * 8 + lr;
+                     #pragma unroll
+@@ -672,7 +677,9 @@ __global__ void __launch_bounds__(ACT, 2) k_ink2_attn_dec_grp_tc(AttnCoreArgs a,
+                         uint32_t b00, b01, b10, b11;
+                         attn_ldsm_x4_trans(sV + vr * 128 + ((vch ^ (vr & 7)) << 3), b00, b01, b10, b11);
+                         tc_mma(oc[j],     hi, b00, b01);
++                        tc_mma(oc[j],     lw, b00, b01);
+                         tc_mma(oc[j + 1], hi, b10, b11);
++                        tc_mma(oc[j + 1], lw, b10, b11);
+                     }
+                 }
+             }
+diff --git a/engine/kernels/ink2_fabric.cuh b/engine/kernels/ink2_fabric.cuh
+index 37549ef..610ff24 100644
+--- a/engine/kernels/ink2_fabric.cuh
++++ b/engine/kernels/ink2_fabric.cuh
+@@ -177,4 +177,68 @@ inline void ar_exchange_sum_bf16_direct(const g6::FabricDev& f, unsigned long lo
+         sa.src[p] = (p == f.rank) ? own_send : reinterpret_cast<const float4*>(f.recv + g6::fab_recv_off(f, par, c, p));
+     k_ink2_ar_sum_bf16<<<grid, 256, 0, st>>>(sa);
+ }
++
++// 8-byte (val, global_id) pair for device-side TP>1 greedy MTP argmax exchange over fabric (zero host sync!).
++struct alignas(8) MtpArgPair
++{
++    float val;
++    int id;
++};
++static_assert(sizeof(MtpArgPair) == 8, "MtpArgPair must be 8 bytes");
++
++struct MtpArgTpArgs
++{
++    const MtpArgPair* src[INK2_AR_MAX_RANKS];
++    int nr, rank, S, K, step_k;
++    int* m_prev;
++    int* draft_out;
++};
++
++__global__ void __launch_bounds__(32) k_ink2_mtp_argmax_reduce_tp(MtpArgTpArgs a)
++{
++    const int s = static_cast<int>(blockIdx.x) * 32 + threadIdx.x;
++    if (s >= a.S) return;
++    float bv = -INFINITY;
++    int bi = -1;
++    #pragma unroll
++    for (int r = 0; r < INK2_AR_MAX_RANKS; ++r)
++    {
++        if (r >= a.nr) break;
++        const uint2 raw = (r == a.rank)
++            ? *reinterpret_cast<const uint2*>(a.src[r] + s)
++            : __ldcv(reinterpret_cast<const uint2*>(a.src[r] + s));
++        const float v = __uint_as_float(raw.x);
++        const int id = static_cast<int>(raw.y);
++        if (id >= 0 && (bi < 0 || v > bv || (v == bv && id < bi)))
++        {
++            bv = v;
++            bi = id;
++        }
++    }
++    if (bi < 0) bi = 0;
++    a.m_prev[s] = bi;
++    a.draft_out[s * a.K + a.step_k] = bi;
++}
++
++inline void ar_mtp_argmax_tp(const g6::FabricDev& f, unsigned long long step, int c, int S, int K, int step_k, int* m_prev, int* draft_out, cudaStream_t st)
++{
++    const size_t bytes = ((static_cast<size_t>(S) * sizeof(MtpArgPair) + 15u) / 16u) * 16u;
++    if (S < 1 || f.nr > INK2_AR_MAX_RANKS || c < 0 || c >= f.ncoll)
++        throw std::runtime_error("ink2::ar_mtp_argmax_tp: S, ranks or collective");
++    const int par = static_cast<int>(step & 1);
++    ArWait w{f, bytes, g6::coll_seq(step, c, f.ncoll), INK2_ERR_AR | (static_cast<unsigned>(c) << 8), par, c};
++    k_ink2_ar_ring_wait<<<1, 32, 0, st>>>(w);
++    MtpArgTpArgs ta{};
++    ta.nr = f.nr;
++    ta.rank = f.rank;
++    ta.S = S;
++    ta.K = K;
++    ta.step_k = step_k;
++    ta.m_prev = m_prev;
++    ta.draft_out = draft_out;
++    const MtpArgPair* own_send = reinterpret_cast<const MtpArgPair*>(f.send + g6::fab_send_off(f, par, c));
++    for (int p = 0; p < f.nr; ++p)
++        ta.src[p] = (p == f.rank) ? own_send : reinterpret_cast<const MtpArgPair*>(f.recv + g6::fab_recv_off(f, par, c, p));
++    k_ink2_mtp_argmax_reduce_tp<<<(S + 31) / 32, 32, 0, st>>>(ta);
++}
+ }   // namespace ink2
+diff --git a/engine/kernels/ink2_mtp.cuh b/engine/kernels/ink2_mtp.cuh
+index 3192843..2714a27 100644
+--- a/engine/kernels/ink2_mtp.cuh
++++ b/engine/kernels/ink2_mtp.cuh
+@@ -227,7 +227,7 @@ __global__ void __launch_bounds__(ACT) k_ink2_mtp_attn(MtpAttnArgs a)
+ // queries sharing the exact same context + block KV rows! 128-bit coalesced K loads, 24x less KV DRAM traffic,
+ // bit-exact FP32 arithmetic order matching k_ink2_mtp_attn.
+ constexpr int MTP_GRP_Q = 32;
+-__global__ void __launch_bounds__(ACT) k_ink2_mtp_attn_grp(MtpAttnArgs a)
++__global__ void __launch_bounds__(ACT) k_ink2_mtp_attn_grp(MtpAttnArgs a, int b_chunk)
+ {
+     __shared__ float qs[MTP_GRP_Q][ATTN_MAX_HD], zs[MTP_GRP_Q][ACT];
+     __shared__ alignas(16) uint16_t ks[GRP_KT][ATTN_MAX_HD + 8];
+@@ -235,7 +235,11 @@ __global__ void __launch_bounds__(ACT) k_ink2_mtp_attn_grp(MtpAttnArgs a)
+ 
+     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+     const int hd = a.hd, sp = static_cast<int>(blockIdx.y), lkv = static_cast<int>(blockIdx.z);
+-    const int s = a.m0 / a.B + static_cast<int>(blockIdx.x);
++    const int n_bc = (a.B + b_chunk - 1) / b_chunk;
++    const int s = a.m0 / a.B + static_cast<int>(blockIdx.x) / n_bc;
++    const int b0 = (static_cast<int>(blockIdx.x) % n_bc) * b_chunk;
++    const int bn = min(b_chunk, a.B - b0);
++    if (bn <= 0) return;
+     const int nctx = a.nctx[s];
+     const int lo = mtp_lo(a.global != 0, a.window, nctx), nc = nctx - lo, nkeys = nc + a.B;
+     const int ns = (nkeys + ATTN_SPAN - 1) / ATTN_SPAN;
+@@ -245,7 +249,7 @@ __global__ void __launch_bounds__(ACT) k_ink2_mtp_attn_grp(MtpAttnArgs a)
+     const int lq1 = min(a.nh_q, (a.kv0 + lkv + 1) * a.gqa - a.q0);
+     const int gq = lq1 - lq0;
+     if (gq <= 0) return;
+-    const int qcnt = a.B * gq;
++    const int qcnt = bn * gq;
+     if (qcnt > MTP_GRP_Q) return;
+ 
+     if (t < qcnt)
+@@ -257,7 +261,7 @@ __global__ void __launch_bounds__(ACT) k_ink2_mtp_attn_grp(MtpAttnArgs a)
+     for (int i = t; i < qcnt * hd; i += ACT)
+     {
+         const int q = i / hd, d = i % hd;
+-        const int row = s * a.B + (q / gq);
++        const int row = s * a.B + b0 + (q / gq);
+         const int lq = lq0 + (q % gq);
+         qs[q][d] = bf(a.q[(static_cast<size_t>(row) * a.nh_q + lq) * hd + d]);
+     }
+@@ -391,7 +395,7 @@ __global__ void __launch_bounds__(ACT) k_ink2_mtp_attn_grp(MtpAttnArgs a)
+ 
+     for (int q = 0; q < qcnt; ++q)
+     {
+-        const int row = s * a.B + (q / gq), lq = lq0 + (q % gq);
++        const int row = s * a.B + b0 + (q / gq), lq = lq0 + (q % gq);
+         if (ns > 1)
+         {
+             const size_t b = static_cast<size_t>(row - a.m0) * a.nh_q + lq;
+@@ -658,6 +662,63 @@ __global__ void __launch_bounds__(256) k_ink2_mtp_fold_argmax_reduce(
+     }
+ }
+ 
++// Reduce NG local argmax partials per session into 8-byte (float val, int global_id) pairs in out_pairs (e.g. fabric send_slot).
++__global__ void __launch_bounds__(256) k_ink2_mtp_fold_argmax_reduce_pair(
++    const float* __restrict__ part_val,
++    const int* __restrict__ part_id,
++    uint2* __restrict__ out_pairs,
++    int NG)
++{
++    __shared__ float sv[8];
++    __shared__ int si[8];
++    const int s = blockIdx.x;
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const size_t base = static_cast<size_t>(s) * NG;
++    float bv = -INFINITY;
++    int bi = -1;
++    for (int i = tid; i < NG; i += 256)
++    {
++        const float v = part_val[base + i];
++        const int id = part_id[base + i];
++        if (id >= 0 && (bi < 0 || v > bv || (v == bv && id < bi)))
++        {
++            bv = v;
++            bi = id;
++        }
++    }
++    #pragma unroll
++    for (int off = 16; off > 0; off >>= 1)
++    {
++        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
++        const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
++        if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi)))
++        {
++            bv = ov;
++            bi = oi;
++        }
++    }
++    if (lane == 0)
++    {
++        sv[warp] = bv;
++        si[warp] = bi;
++    }
++    __syncthreads();
++    if (tid == 0)
++    {
++        float mv = sv[0];
++        int mi = si[0];
++        for (int w = 1; w < 8; ++w)
++        {
++            if (si[w] >= 0 && (mi < 0 || sv[w] > mv || (sv[w] == mv && si[w] < mi)))
++            {
++                mv = sv[w];
++                mi = si[w];
++            }
++        }
++        out_pairs[s] = make_uint2(__float_as_uint(mv), static_cast<unsigned>(mi));
++    }
++}
++
+ // Batched fused TP=1 greedy MTP fold GEMV + bias + base + softcap30 + CTA-local argmax (BF16 fold_w).
+ // Reads fold_w and fold_b ONCE for up to MAX_S sessions (8x less DRAM traffic at c=8, 4x at c=4)!
+ // Lanes 0..ns-1 own sessions s0..s0+ns-1 in parallel for base load + softcap30 + argmax.
+@@ -670,7 +731,7 @@ __global__ void __launch_bounds__(128) k_ink2_mtp_fold_argmax_batch(
+     const uint16_t* __restrict__ base,
+     float* __restrict__ part_val,
+     int* __restrict__ part_id,
+-    int S, int K, int step, int R, int vr, int valid)
++    int S, int K, int step, int R, int vr, int valid, int v0 = 0)
+ {
+     __shared__ float s_lat[MAX_S][512];
+     __shared__ float s_val[4][MAX_S];
+@@ -687,7 +748,7 @@ __global__ void __launch_bounds__(128) k_ink2_mtp_fold_argmax_batch(
+     __syncthreads();
+ 
+     const int r8 = R >> 3;
+-    const int vlim = vr < valid ? vr : valid;
++    const int vlim = max(0, min(vr, valid - v0));
+     float best_v = -INFINITY;
+     int best_id = -1;
+     const uint16_t* my_base = (lane < ns) ? (base + (static_cast<size_t>(s0 + lane) * K + step) * vr) : nullptr;
+@@ -742,10 +803,11 @@ __global__ void __launch_bounds__(128) k_ink2_mtp_fold_argmax_batch(
+             const float bias = rbf(add_rn(bf(__ldg(fold_b + v)), my_acc));
+             const float z = rbf(add_rn(bf(__ldg(my_base + v)), bias));
+             const float lg = softcap30(z);
+-            if (best_id < 0 || lg > best_v || (lg == best_v && v < best_id))
++            const int gid = v0 + v;
++            if (best_id < 0 || lg > best_v || (lg == best_v && gid < best_id))
+             {
+                 best_v = lg;
+-                best_id = v;
++                best_id = gid;
+             }
+         }
+     }
+@@ -783,7 +845,7 @@ __global__ void __launch_bounds__(128) k_ink2_mtp_fold_argmax_batch_i8(
+     const uint16_t* __restrict__ base,
+     float* __restrict__ part_val,
+     int* __restrict__ part_id,
+-    int S, int K, int step, int R, int vr, int valid)
++    int S, int K, int step, int R, int vr, int valid, int v0 = 0)
+ {
+     __shared__ float s_lat[MAX_S][512];
+     __shared__ float s_val[4][MAX_S];
+@@ -800,7 +862,7 @@ __global__ void __launch_bounds__(128) k_ink2_mtp_fold_argmax_batch_i8(
+     __syncthreads();
+ 
+     const int r8 = R >> 3;
+-    const int vlim = vr < valid ? vr : valid;
++    const int vlim = max(0, min(vr, valid - v0));
+     float best_v = -INFINITY;
+     int best_id = -1;
+     const uint16_t* my_base = (lane < ns) ? (base + (static_cast<size_t>(s0 + lane) * K + step) * vr) : nullptr;
+@@ -860,10 +922,11 @@ __global__ void __launch_bounds__(128) k_ink2_mtp_fold_argmax_batch_i8(
+             const float bias = rbf(add_rn(bf(__ldg(fold_b + v)), my_acc));
+             const float z = rbf(add_rn(bf(__ldg(my_base + v)), bias));
+             const float lg = softcap30(z);
+-            if (best_id < 0 || lg > best_v || (lg == best_v && v < best_id))
++            const int gid = v0 + v;
++            if (best_id < 0 || lg > best_v || (lg == best_v && gid < best_id))
+             {
+                 best_v = lg;
+-                best_id = v;
++                best_id = gid;
+             }
+         }
+     }
+@@ -902,7 +965,7 @@ __global__ void __launch_bounds__(128) k_ink2_mtp_fold_argmax_r256_i8(
+     const uint16_t* __restrict__ base,
+     float* __restrict__ part_val,
+     int* __restrict__ part_id,
+-    int S, int K, int step, int vr, int valid)
++    int S, int K, int step, int vr, int valid, int v0 = 0)
+ {
+     __shared__ float s_lat[MAX_S][256];
+     __shared__ float s_val[8][MAX_S];
+@@ -915,7 +978,7 @@ __global__ void __launch_bounds__(128) k_ink2_mtp_fold_argmax_r256_i8(
+         s_lat[i >> 8][i & 255] = bf(latent[static_cast<size_t>(s0 + (i >> 8)) * 256 + (i & 255)]);
+     __syncthreads();
+ 
+-    const int vlim = vr < valid ? vr : valid;
++    const int vlim = max(0, min(vr, valid - v0));
+     float best_v = -INFINITY;
+     int best_id = -1;
+     const uint16_t* my_base = (hlane < ns) ? (base + (static_cast<size_t>(s0 + hlane) * K + step) * vr) : nullptr;
+@@ -978,10 +1041,11 @@ __global__ void __launch_bounds__(128) k_ink2_mtp_fold_argmax_r256_i8(
+             my_acc *= __ldg(fold_scale + v);
+             const float bias = rbf(add_rn(bf(__ldg(fold_b + v)), my_acc));
+             const float z = rbf(add_rn(bf(__ldg(my_base + v)), bias));
+-            if (best_id < 0 || z > best_v || (z == best_v && v < best_id))
++            const int gid = v0 + v;
++            if (best_id < 0 || z > best_v || (z == best_v && gid < best_id))
+             {
+                 best_v = z;
+-                best_id = v;
++                best_id = gid;
+             }
+         }
+     }
+@@ -1045,6 +1109,43 @@ inline void mtp_fold_argmax_launch(
+     k_ink2_mtp_fold_argmax_reduce<<<S, 256, 0, st>>>(part_val, part_id, m_prev, draft_out, NG, K, step);
+ }
+ 
++// TP > 1 device-side greedy MTP fold argmax: writes S x 8-byte (val, global_id) pairs directly into out_pairs (send_slot).
++inline void mtp_fold_argmax_pair_launch(
++    const uint16_t* latent, const uint16_t* fold_w, const int8_t* fold_w_i8, const float* fold_scale,
++    const uint16_t* fold_b, const uint16_t* base,
++    float* part_val, int* part_id, void* out_pairs,
++    int NG, int S, int K, int step, int R, int vr, int valid, int v0, cudaStream_t st)
++{
++    if (fold_w_i8 != nullptr && fold_scale != nullptr)
++    {
++        if (R == 256 && ((reinterpret_cast<uintptr_t>(fold_w_i8) & 15u) == 0))
++        {
++            if (S == 1)
++                k_ink2_mtp_fold_argmax_r256_i8<1><<<dim3(NG, 1), 128, 0, st>>>(latent, fold_w_i8, fold_scale, fold_b, base, part_val, part_id, S, K, step, vr, valid, v0);
++            else if (S <= 4)
++                k_ink2_mtp_fold_argmax_r256_i8<4><<<dim3(NG, 1), 128, 0, st>>>(latent, fold_w_i8, fold_scale, fold_b, base, part_val, part_id, S, K, step, vr, valid, v0);
++            else
++                k_ink2_mtp_fold_argmax_r256_i8<8><<<dim3(NG, (S + 7) / 8), 128, 0, st>>>(latent, fold_w_i8, fold_scale, fold_b, base, part_val, part_id, S, K, step, vr, valid, v0);
++        }
++        else if (S == 1)
++            k_ink2_mtp_fold_argmax_batch_i8<1><<<dim3(NG, 1), 128, 0, st>>>(latent, fold_w_i8, fold_scale, fold_b, base, part_val, part_id, S, K, step, R, vr, valid, v0);
++        else if (S <= 4)
++            k_ink2_mtp_fold_argmax_batch_i8<4><<<dim3(NG, 1), 128, 0, st>>>(latent, fold_w_i8, fold_scale, fold_b, base, part_val, part_id, S, K, step, R, vr, valid, v0);
++        else
++            k_ink2_mtp_fold_argmax_batch_i8<8><<<dim3(NG, (S + 7) / 8), 128, 0, st>>>(latent, fold_w_i8, fold_scale, fold_b, base, part_val, part_id, S, K, step, R, vr, valid, v0);
++    }
++    else
++    {
++        if (S == 1)
++            k_ink2_mtp_fold_argmax_batch<1><<<dim3(NG, 1), 128, 0, st>>>(latent, fold_w, fold_b, base, part_val, part_id, S, K, step, R, vr, valid, v0);
++        else if (S <= 4)
++            k_ink2_mtp_fold_argmax_batch<4><<<dim3(NG, 1), 128, 0, st>>>(latent, fold_w, fold_b, base, part_val, part_id, S, K, step, R, vr, valid, v0);
++        else
++            k_ink2_mtp_fold_argmax_batch<8><<<dim3(NG, (S + 7) / 8), 128, 0, st>>>(latent, fold_w, fold_b, base, part_val, part_id, S, K, step, R, vr, valid, v0);
++    }
++    k_ink2_mtp_fold_argmax_reduce_pair<<<S, 256, 0, st>>>(part_val, part_id, reinterpret_cast<uint2*>(out_pairs), NG);
++}
++
+ // ---------------------------------------------------------------------------------------------- launches
+ inline void mtp_mix_norm(const uint16_t* taps, size_t row_stride, size_t tap_stride, const int* rows, const uint16_t* alpha, const uint16_t* w, uint16_t* out,
+                          int M, int ntaps, int H, cudaStream_t st)
+@@ -1082,15 +1183,18 @@ inline void mtp_attn(MtpAttnArgs a, int MB, int nctx_max, float* part, size_t pa
+         const int lq1 = std::min(a.nh_q, (a.kv0 + lkv + 1) * a.gqa - a.q0);
+         if (lq1 - lq0 > max_gq) max_gq = lq1 - lq0;
+     }
+-    const bool use_grp = grp_on && a.B * max_gq <= MTP_GRP_Q && a.hd <= ATTN_MAX_HD && mb >= a.B && (MB % a.B == 0);
++    const bool use_grp = grp_on && max_gq <= MTP_GRP_Q && a.hd <= ATTN_MAX_HD && mb >= a.B && (MB % a.B == 0);
+     if (use_grp)
+     {
++        const int max_bc = std::max(1, std::min(a.B, MTP_GRP_Q / max_gq));
++        const int n_bc = (a.B + max_bc - 1) / max_bc;
++        const int b_chunk = (a.B + n_bc - 1) / n_bc;
+         const int mb_grp = std::max(1, mb / a.B) * a.B;
+         for (int m0 = 0; m0 < MB; m0 += mb_grp)
+         {
+             const int rows = MB - m0 < mb_grp ? MB - m0 : mb_grp;
+             a.m0 = m0;
+-            k_ink2_mtp_attn_grp<<<dim3(rows / a.B, a.smax, nh_kv), ACT, 0, st>>>(a);
++            k_ink2_mtp_attn_grp<<<dim3((rows / a.B) * n_bc, a.smax, nh_kv), ACT, 0, st>>>(a, b_chunk);
+             if (a.smax > 1) k_ink2_mtp_attn_merge<<<rows * a.nh_q, ACT, 0, st>>>(a);
+         }
+         return;
+diff --git a/engine/runtime/ink2_m4.cu b/engine/runtime/ink2_m4.cu
+index fd34851..ec73ef8 100644
+--- a/engine/runtime/ink2_m4.cu
++++ b/engine/runtime/ink2_m4.cu
+@@ -92,6 +92,10 @@ struct Wire
+     {
+         ink2::ar_exchange_sum_bf16_direct(f, step, cnext++, n_elems, out_bf16, 0);
+     }
++    void fast_mtp_argmax(int S, int K, int step_k, int* m_prev, int* draft_out)
++    {
++        ink2::ar_mtp_argmax_tp(f, step, cnext++, S, K, step_k, m_prev, draft_out, 0);
++    }
+     void fast_host(uint8_t* parts, size_t bytes)
+     {
+         INK2RT_CK(cudaStreamSynchronize(0));   // the device's collectives are before this one
+@@ -316,6 +320,7 @@ int main(int argc, char** argv)
+             e.gather_sum = [&w](int, const float* local_src, size_t n_elems, uint16_t* out_bf16) { w.fast_dev_sum(local_src, n_elems, out_bf16); };
+             e.send_slot = [&w]() { return w.fast_send_slot(); };
+             e.gather_sum_direct = [&w](int, size_t n_elems, uint16_t* out_bf16) { w.fast_dev_sum_direct(n_elems, out_bf16); };
++            e.gather_mtp_argmax = [&w](int, int S, int K, int step_k, int* m_prev, int* draft_out) { w.fast_mtp_argmax(S, K, step_k, m_prev, draft_out); };
+             e.gather_head = [&w](int, uint8_t* parts, size_t bytes) { w.fast_host(parts, bytes); };
+         }
+         else
+diff --git a/engine/runtime/ink2_step.cuh b/engine/runtime/ink2_step.cuh
+index 477b67a..33c65d2 100644
+--- a/engine/runtime/ink2_step.cuh
++++ b/engine/runtime/ink2_step.cuh
+@@ -683,6 +683,7 @@ public:
+     std::function<void(int coll, const float* local_dev, size_t n_elems, uint16_t* out_bf16)> gather_sum;
+     std::function<float*()> send_slot;
+     std::function<void(int coll, size_t n_elems, uint16_t* out_bf16)> gather_sum_direct;
++    std::function<void(int coll, int S, int K, int step_k, int* m_prev, int* draft_out)> gather_mtp_argmax;
+     std::function<void(int coll, uint8_t* host_parts, size_t bytes)> gather_head;
+     // Options::fast_allreduce (ink2_m4.cu sets both or neither): the collectives of one forward, or of one mtp_draft,
+     // are one fabric step. step_begin gets the bytes of its collectives in order, before the first gather; step_end
+@@ -899,6 +900,10 @@ public:
+             if (max_tr3_eb > 0) init_mx8_moe();
+             init_mx8_dense();
+         }
++        else if (o.nloc == 1)
++        {
++            init_rel_proj_t();
++        }
+         if (max_tr3_eb > 0) init_tr3_wide();
+         d_slot = dalloc<int>(o.max_rows);
+         d_pos = dalloc<int>(o.max_rows);
+@@ -938,14 +943,17 @@ public:
+             ink2::splitk_buf() = dalloc<float>(SK_CAP);
+             ink2::splitk_cap() = SK_CAP;
+         }
++        if (o.nloc == 1)
++        {
++            INK2RT_CK(cudaHostAlloc(&h_meta_pin, sizeof(int) * static_cast<size_t>(4) * o.max_rows, cudaHostAllocDefault));
++            INK2RT_CK(cudaHostAlloc(&h_head_pin, head_bytes(std::max(o.max_rows, o.slots)), cudaHostAllocDefault));
++            INK2RT_CK(cudaHostAlloc(&h_acc_pin, static_cast<size_t>(o.max_rows), cudaHostAllocDefault));
++        }
+         if (o.nr == 1 && o.nloc == 1)
+         {
+             int prio_lo = 0, prio_hi = 0;
+             INK2RT_CK(cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi));
+             INK2RT_CK(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, prio_hi));
+-            INK2RT_CK(cudaHostAlloc(&h_meta_pin, sizeof(int) * static_cast<size_t>(4) * o.max_rows, cudaHostAllocDefault));
+-            INK2RT_CK(cudaHostAlloc(&h_head_pin, head_bytes(std::max(o.max_rows, o.slots)), cudaHostAllocDefault));
+-            INK2RT_CK(cudaHostAlloc(&h_acc_pin, static_cast<size_t>(o.max_rows), cudaHostAllocDefault));
+             use_graph = o.use_graph < 0 ? knob::ink2_graph() : o.use_graph != 0;
+             max_graphs = static_cast<size_t>(std::max<int64_t>(0, knob::ink2_max_graphs()));
+         }
+@@ -954,7 +962,7 @@ public:
+             if (!df2_path.empty()) init_dflash2(df2_path);
+             else init_mtp();
+         }
+-        if (o.nr == 1 && o.nloc == 1 && o.mtp > 0)
++        if (o.nloc == 1 && o.mtp > 0)
+         {
+             INK2RT_CK(cudaHostAlloc(&h_mtp_meta_pin, sizeof(int) * (static_cast<size_t>(4) * o.slots + static_cast<size_t>(o.slots) * c.mtp_block), cudaHostAllocDefault));
+             INK2RT_CK(cudaHostAlloc(&h_draft_out_pin, sizeof(int) * static_cast<size_t>(o.slots) * o.mtp, cudaHostAllocDefault));
+@@ -1368,7 +1376,7 @@ public:
+                     const bool direct_send = (T > 1 && o.nloc == 1 && send_slot && gather_sum_direct);
+                     float* part_out = (T == 1) ? nullptr : (direct_send ? send_slot() : (parts + static_cast<size_t>(o.rank0 + i) * n));
+                     ink2::attn_forward(x.g, x.aw, x.as, wk_run, rw, rh.max_pos, qi, split_kv ? ki : qi, split_kv ? vi : qi, M, T == 1 ? att_dst : nullptr,
+-                                       part_out, st, tc, pf, T == 1 ? &x.mx8_aw : nullptr, glob_span, dec_grp_rows);
++                                       part_out, st, tc, pf, o.nloc == 1 ? &x.mx8_aw : nullptr, glob_span, dec_grp_rows);
+                 }
+                 if (T > 1)
+                 {
+@@ -1584,7 +1592,6 @@ public:
+         if (graph_ok)
+         {
+             const int eff_glob_span = ink2::attn_effective_glob_span(glob_span, rh.max_pos);
+-            const int eff_grp_r = std::max(1, std::min(8, dec_grp_rows));
+             const auto g0 = rank_geom(o.rank0, false);
+             int max_gq0 = 1;
+             for (int lkv = 0; lkv < g0.nh_kv; ++lkv)
+@@ -1593,7 +1600,8 @@ public:
+                 const int lq1 = std::min(g0.nh_q, (g0.kv0 + lkv + 1) * g0.gqa - g0.q0);
+                 if (lq1 - lq0 > max_gq0) max_gq0 = lq1 - lq0;
+             }
+-            const bool grp_tc_dec0 = ink2::dec_grp_tc_enabled() && ink2::attn_sm80_supported() && g0.hd == ink2::ATTN_MAX_HD && g0.rel_dim == ink2::TC_RD && max_gq0 <= 3;
++            const int eff_grp_r = std::max(1, std::min(dec_grp_rows, 24 / max_gq0));
++            const bool grp_tc_dec0 = ink2::dec_grp_tc_enabled() && ink2::attn_sm80_supported() && g0.hd == ink2::ATTN_MAX_HD && g0.rel_dim == ink2::TC_RD && max_gq0 <= 6;
+             const bool loc_single = grp_tc_dec0 && ((M + eff_grp_r - 1) / eff_grp_r) * g0.nh_kv >= 48;
+             const int sm_loc = ink2::attn_splits(false, c.window, rh.max_pos, ink2::attn_effective_local_span(c.window, loc_single));
+             const int sm_glb = ink2::attn_splits(true, c.window, rh.max_pos, eff_glob_span);
+@@ -1798,16 +1806,20 @@ public:
+             INK2RT_CK(cudaMemcpy(m_pos, pos.data(), sizeof(int) * MB, cudaMemcpyHostToDevice));
+         }
+         const size_t n = static_cast<size_t>(MB) * H;
++        const bool mtp_fast_argmax_on = knob::ink2_mtp_fast_argmax();
++        bool all_greedy = ((T == 1 || (o.nloc == 1 && send_slot && gather_mtp_argmax)) && R % 8 == 0 && R <= 512 && m_arg_val != nullptr);
++        for (int s = 0; s < S && all_greedy; ++s)
++            if (samples[static_cast<size_t>(s)].inv_temp > 0.f) all_greedy = false;
++        const bool tp_fast_greedy = (T > 1 && all_greedy && mtp_fast_argmax_on);
+         if (T > 1 && step_begin)
+         {
+             std::vector<uint32_t> sz(2 * ML.size(), static_cast<uint32_t>(n * 4));
+-            sz.insert(sz.end(), static_cast<size_t>(K), static_cast<uint32_t>((head_bytes(S) + 7) / 8 * 8));
++            const uint32_t h_sz = tp_fast_greedy
++                ? static_cast<uint32_t>(((static_cast<size_t>(S) * 8u + 15u) / 16u) * 16u)
++                : static_cast<uint32_t>((head_bytes(S) + 7) / 8 * 8);
++            sz.insert(sz.end(), static_cast<size_t>(K), h_sz);
+             step_begin(sz);
+         }
+-        bool all_greedy = (T == 1 && R % 8 == 0 && R <= 512 && m_arg_val != nullptr);
+-        for (int s = 0; s < S && all_greedy; ++s)
+-            if (samples[static_cast<size_t>(s)].inv_temp > 0.f) all_greedy = false;
+-        const bool mtp_fast_argmax_on = knob::ink2_mtp_fast_argmax();
+         out.assign(static_cast<size_t>(S) * K, 0);
+ 
+         auto run_mtp_body_and_lm = [&](bool allow_blas) {
+@@ -2047,16 +2059,44 @@ public:
+             MtpWork& w0 = mwk[0];
+             for (int step = 0; step < K; ++step)
+             {
+-                ink2::ProfScope _ps(pf, ink2::PS_MTP_RNN_FOLD, st);
+-                ink2::k_ink2_mtp_inp<<<ink2::cells_grid(static_cast<size_t>(S) * 2 * R), 256, 0, st>>>(m_state, markov_w1, m_prev, m_inp, S, R);
+-                ink2::gemm_f32(m_inp, w_rec, S, 2 * R, G, m_rec, st);
+-                ink2::k_ink2_mtp_gate<<<ink2::cells_grid(static_cast<size_t>(S) * R), 256, 0, st>>>(rnn_bias, m_hidp, m_frp, m_rec, m_state, m_latent, S, K, step, R);
+-                ink2::mtp_fold_argmax_launch(
+-                    m_latent, w0.fold_w, w0.fold_w_i8, w0.fold_scale, w0.fold_b, w0.base,
+-                    m_arg_val, m_arg_id, m_prev, m_draft_out, NG, S, K, step, R, vr, c.valid, st);
++                {
++                    ink2::ProfScope _ps(pf, ink2::PS_MTP_RNN_FOLD, st);
++                    ink2::k_ink2_mtp_inp<<<ink2::cells_grid(static_cast<size_t>(S) * 2 * R), 256, 0, st>>>(m_state, markov_w1, m_prev, m_inp, S, R);
++                    ink2::gemm_f32(m_inp, w_rec, S, 2 * R, G, m_rec, st);
++                    ink2::k_ink2_mtp_gate<<<ink2::cells_grid(static_cast<size_t>(S) * R), 256, 0, st>>>(rnn_bias, m_hidp, m_frp, m_rec, m_state, m_latent, S, K, step, R);
++                    if (T == 1)
++                    {
++                        ink2::mtp_fold_argmax_launch(
++                            m_latent, w0.fold_w, w0.fold_w_i8, w0.fold_scale, w0.fold_b, w0.base,
++                            m_arg_val, m_arg_id, m_prev, m_draft_out, NG, S, K, step, R, vr, c.valid, st);
++                    }
++                    else
++                    {
++                        void* slot_p = reinterpret_cast<void*>(send_slot());
++                        ink2::mtp_fold_argmax_pair_launch(
++                            m_latent, w0.fold_w, w0.fold_w_i8, w0.fold_scale, w0.fold_b, w0.base,
++                            m_arg_val, m_arg_id, slot_p, NG, S, K, step, R, vr, c.valid, o.rank0 * vr, st);
++                    }
++                }
++                if (T > 1)
++                {
++                    ink2::ProfScope _ps(pf, ink2::PS_MTP_HEAD_PACK, st);
++                    gather_mtp_argmax(coll++, S, K, step, m_prev, m_draft_out);
++                }
++            }
++            if (h_draft_out_pin)
++            {
++                INK2RT_CK(cudaMemcpyAsync(h_draft_out_pin, m_draft_out, sizeof(int) * static_cast<size_t>(S) * K, cudaMemcpyDeviceToHost, st));
++                if (T > 1 && step_end) step_end();
++                else INK2RT_CK(cudaStreamSynchronize(st));
++                memcpy(out.data(), h_draft_out_pin, sizeof(int) * static_cast<size_t>(S) * K);
++            }
++            else
++            {
++                INK2RT_CK(cudaMemcpyAsync(out.data(), m_draft_out, sizeof(int) * static_cast<size_t>(S) * K, cudaMemcpyDeviceToHost, st));
++                if (T > 1 && step_end) step_end();
++                else INK2RT_CK(cudaStreamSynchronize(st));
+             }
+-            INK2RT_CK(cudaMemcpyAsync(out.data(), m_draft_out, sizeof(int) * static_cast<size_t>(S) * K, cudaMemcpyDeviceToHost, st));
+-            INK2RT_CK(cudaStreamSynchronize(st));
+             if (pf) pf->end_op(st);
+             return;
+         }
+@@ -2600,7 +2640,7 @@ private:
+         {
+             const bool mtp_i8_on = knob::ink2_mtp_int8_lm();
+             const int iw_l = c.mtp_inter / T;
+-            if (mtp_i8_on && T == 1 && (H % 128 == 0) && (iw_l % 128 == 0))
++            if (mtp_i8_on && (H % 128 == 0) && (iw_l % 128 == 0))
+             {
+                 auto qmat = [&](const uint16_t* src, int N, int K, int8_t*& dst, float*& sc) {
+                     dst = dalloc<int8_t>(static_cast<size_t>(N) * K);
+@@ -2816,6 +2856,25 @@ private:
+                     n_cached, mode, (double)n_cached * c.NE * 3.0 * I * c.H * 1.03125 / (1024.0 * 1024.0 * 1024.0));
+     }
+ 
++    void init_rel_proj_t()
++    {
++        std::vector<uint16_t*> phys(static_cast<size_t>(c.n_layers), nullptr);
++        for (Layer& s : L)
++        {
++            RankPart& x = s.rk[0];
++            if (phys[static_cast<size_t>(s.l)] == nullptr)
++            {
++                uint16_t* rpt = dalloc<uint16_t>(static_cast<size_t>(x.g.rel_win) * x.g.rel_dim);
++                ink2::mx8::transpose_bf16(x.aw.rel_proj, rpt, x.g.rel_dim, x.g.rel_win, 0);
++                phys[static_cast<size_t>(s.l)] = rpt;
++            }
++            x.mx8_aw = ink2::mx8::Mx8AttnMats{};
++            x.mx8_aw.rel_proj_t = phys[static_cast<size_t>(s.l)];
++            x.mx8_aw.mode = 0;
++        }
++        INK2RT_CK(cudaDeviceSynchronize());
++    }
++
+     void init_mx8_dense()
+     {
+         const bool sm120 = ink2::mx8::mx8_supported();
+-- 
+2.55.0
+

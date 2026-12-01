@@ -1,0 +1,62 @@
+# Inkling 2 Small on four NVIDIA DGX Sparks (GB10), switchless 200G RoCE ring.
+# Run the SAME compose.yaml and .env on all four Sparks.
+# The first address in PEERS is the head and serves the OpenAI API on port 8100.
+#
+#   cp .env.example .env          # edit PEERS and MODEL_DIR to match your ring
+#   ./scripts/build.sh            # build patched g6m4_ink2 + options.py into ./out/
+#   # copy ./out/g6m4_ink2 and ./out/options.py to the same path on all four Sparks
+#   docker compose up -d
+#   docker compose logs -f
+name: ink2-4x-spark
+services:
+  gr8:
+    image: ${GR8_IMAGE:-ghcr.io/kindlingai/gr8:v1.8.0}
+    container_name: ink2-4x-spark
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - GR8_WORK_DIR=/var/lib/gr8/home
+      - MODEL_CACHE=/var/lib/gr8/cache
+      - PY=/usr/bin/python3
+      - FRONT_BIN=/opt/gr8/bin/g6front-rs
+    network_mode: host
+    pid: host
+    devices:
+      - /dev/infiniband:/dev/infiniband
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ulimits:
+      memlock: -1
+      core: 0
+    cap_drop: [ALL]
+    cap_add: [IPC_LOCK]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    oom_score_adj: 1000
+    init: true
+    stop_grace_period: ${GR8_STOP_GRACE:-30s}
+    volumes:
+      - ${GR8_CACHE:-cache}:/var/lib/gr8/cache
+      - ${GR8_HOME:-home}:/var/lib/gr8/home
+      - ${MODEL_DIR:-./models/ink2}:/models/ink2:ro
+      - ${LOCAL_BIN_DIR:-./out}/g6m4_ink2:/opt/gr8/bin/g6m4_ink2:ro
+      - ${LOCAL_BIN_DIR:-./out}/options.py:/opt/gr8/tools/launch/options.py:ro
+    healthcheck:
+      test: ["CMD-SHELL", "exec /opt/gr8/gr8 \"$${GR8_MODEL}\" health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30m
+    restart: on-failure
+
+volumes:
+  cache:
+  home:

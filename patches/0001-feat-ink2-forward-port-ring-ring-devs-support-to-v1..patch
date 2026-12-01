@@ -1,0 +1,79 @@
+From 3aa85c7ce85eff43a5e91cb4968d9ddd4a57cd47 Mon Sep 17 00:00:00 2001
+From: Platform Q AI <noreply@platformq.ai>
+Date: Tue, 1 Dec 2026 16:57:05 +0000
+Subject: [PATCH 01/10] feat(ink2): forward-port --ring / --ring-devs support
+ to v1.8.0
+
+---
+ engine/runtime/ink2_m4.cu | 20 +++++++++++++++++---
+ 1 file changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/engine/runtime/ink2_m4.cu b/engine/runtime/ink2_m4.cu
+index 9b9b32e..8e83c26 100644
+--- a/engine/runtime/ink2_m4.cu
++++ b/engine/runtime/ink2_m4.cu
+@@ -3,7 +3,8 @@
+ // Rust loader; the rank's partial sums cross the RDMA fabric (comms/fabric.h) and are summed in rank order, as
+ // m4sim_ink2 (ink2_sim.cu) sums them on one GPU.
+ //
+-//   g6m4_ink2 --rank R --ips a,b,.. [--ips2 a,b,..] [--proxy-cpu N] --v2-dense DIR [--layers all|0,5,..]
++//   g6m4_ink2 --rank R --ips a,b,.. [--ips2 a,b,.. | --ring [--ring-devs relay-out,next,relay-in,prev]] [--proxy-cpu N]
++//             --v2-dense DIR [--layers all|0,5,..]
+ //             [--top-p-cands 256] [--chunk 8] [--prefill 512] [--cap 262144] [--graph|--no-graph] [--mtp 0..7]
+ //             [--reuse-prefix] [--kv-store SPEC] [--kv-keep S] [--kv-system-after N] [--kv-write-limit F]
+ //             --serve DIR --s2-port PORT --s2-sessions N --s2-epoch E [--set-id ID]
+@@ -146,7 +147,8 @@ int main(int argc, char** argv)
+     std::vector<std::string> kv_tiers;
+     int rank = -1, proxy_cpu = -1, gen = 16, chunk = 8, prefill = 512, nc = 256, cap = 262144, pool_rows = 0, mtp = 0, s2port = 7341, s2sess = 1, s2epoch = 0, kv_sys_after = 2, graph_opt = -1;
+     double kv_wlim = 0.0;
+-    bool reuse = false;
++    bool reuse = false, ring = false;
++    std::string ring_devs;
+     float temp = 0.f, top_p = 1.f;
+     uint32_t seed = 1234;
+     for (int i = 1; i < argc; ++i)
+@@ -160,6 +162,8 @@ int main(int argc, char** argv)
+         else if (a == "--ips") ips = val();
+         else if (a == "--ips2") ips2 = val();
+         else if (a == "--proxy-cpu") proxy_cpu = atoi(val().c_str());
++        else if (a == "--ring") ring = true;   // switchless ring (comms/fabric.cpp): the diagonal is relayed by the next rank
++        else if (a == "--ring-devs") ring_devs = val();
+         else if (a == "--v2-dense" || a == "--model") dir = val();
+         else if (a == "--manifest" || a == "--pack") val();   // a pack build's flags: the checkpoint is the model here
+         else if (a == "--layers") layers = val();
+@@ -193,7 +197,8 @@ int main(int argc, char** argv)
+         else die("unknown option " + a);
+     }
+     if (!kv_tiers.empty()) reuse = true;
+-    const std::vector<std::string> ip = split(ips), ip2 = split(ips2);
++    const std::vector<std::string> ip = split(ips);
++    std::vector<std::string> ip2 = split(ips2);
+     const int nr = static_cast<int>(ip.size());
+     if (nr != G6_NR) die("--ips names " + std::to_string(nr) + " ranks; this instance is TP " + std::to_string(G6_NR));
+     if (nc < 0 || nc > 2048 / G6_NR) die("--top-p-cands must be 0.." + std::to_string(2048 / G6_NR));
+@@ -209,6 +214,13 @@ int main(int argc, char** argv)
+     if (kv_keep != "system" && kv_keep != "sessions" && kv_keep != "all") die("--kv-keep must be system, sessions or all");
+     if (kv_sys_after < 1 || kv_wlim < 0.0) die("--kv-system-after >= 1, --kv-write-limit >= 0");
+     if (!ip2.empty() && ip2.size() != ip.size()) die("--ips2 must name as many addresses as --ips");
++    const std::vector<std::string> rdev = split(ring_devs);
++    if (ring && !(nr == 3 || nr == 4)) die("--ring needs TP 3 or 4");
++    if (ring && !ip2.empty()) {
++        std::fprintf(stderr, "ink2: --ring: ignoring --ips2, the ring's rails are its four cabled devices\n");
++        ip2.clear();
++    }
++    if (!rdev.empty() && !(ring && rdev.size() == 4)) die("--ring-devs names four devices, with --ring");
+     knob::init();
+     ink2::narrow_mma_cta() = knob::ink2_mma_narrow_cta();
+     INK2RT_CK(cudaSetDeviceFlags(cudaDeviceMapHost));
+@@ -265,6 +277,8 @@ int main(int argc, char** argv)
+         cfg.ips = ip;
+         cfg.ips2 = ip2;
+         cfg.proxy_cpu = proxy_cpu;
++        cfg.ring = ring;
++        cfg.ring_devs = rdev;
+         const bool fast = e.fast_allreduce();
+         cfg.ncoll = fast ? e.max_collectives() : 1;
+         if (fast)
+-- 
+2.55.0
+

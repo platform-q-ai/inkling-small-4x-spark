@@ -1,0 +1,358 @@
+From 064644472a573e6606507e429ceaf689f7dc33a1 Mon Sep 17 00:00:00 2001
+From: Platform Q AI <noreply@platformq.ai>
+Date: Tue, 1 Dec 2026 17:55:56 +0000
+Subject: [PATCH 03/10] perf(ink2): 8x MoE RDMA reduction via local FP32
+ combine + fused AR sum + full profiling
+
+---
+ engine/kernels/ink2_fabric.cuh | 60 +++++++++++++++++++++
+ engine/kernels/ink2_moe.cuh    | 33 ++++++++++++
+ engine/runtime/ink2_m4.cu      |  5 ++
+ engine/runtime/ink2_prof.cuh   |  4 ++
+ engine/runtime/ink2_step.cuh   | 97 ++++++++++++++++++++++++++--------
+ 5 files changed, 177 insertions(+), 22 deletions(-)
+
+diff --git a/engine/kernels/ink2_fabric.cuh b/engine/kernels/ink2_fabric.cuh
+index 50d1557..83462e8 100644
+--- a/engine/kernels/ink2_fabric.cuh
++++ b/engine/kernels/ink2_fabric.cuh
+@@ -12,6 +12,7 @@
+ // (0x61000000 | c << 8 | peer); the host reads it at the end of the step.
+ #pragma once
+ #include "../comms/fabric.h"
++#include <cuda_bf16.h>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cuda_runtime.h>
+@@ -94,4 +95,63 @@ inline void ar_exchange(const g6::FabricDev& f, unsigned long long step, int c,
+             k_ink2_ar_copy<true><<<grid, 256, 0, st>>>(reinterpret_cast<const uint4*>(f.recv + g6::fab_recv_off(f, par, c, p)),
+                                                        reinterpret_cast<uint4*>(parts + static_cast<size_t>(p) * bytes), n16);
+ }
++struct ArSumArgs
++{
++    const float4* src[INK2_AR_MAX_RANKS];
++    int nr, rank;
++    size_t n4;
++    uint2* out;   // 4 x uint16_t BF16 per float4
++};
++
++__device__ __forceinline__ uint16_t ar_f32_to_bf16(float x)
++{
++    __nv_bfloat16 b = __float2bfloat16_rn(x);
++    return *reinterpret_cast<const uint16_t*>(&b);
++}
++
++// Fused recv + exact rank-order FP32 sum -> BF16 (reads peer recv slots via __ldcv, zero intermediate copy to parts).
++__global__ void __launch_bounds__(256) k_ink2_ar_sum_bf16(ArSumArgs a)
++{
++    const size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
++    if (i >= a.n4) return;
++    float4 s = (a.rank == 0) ? a.src[0][i] : __ldcv(a.src[0] + i);
++    #pragma unroll
++    for (int r = 1; r < INK2_AR_MAX_RANKS; ++r)
++    {
++        if (r >= a.nr) break;
++        const float4 v = (r == a.rank) ? a.src[r][i] : __ldcv(a.src[r] + i);
++        s.x = __fadd_rn(s.x, v.x);
++        s.y = __fadd_rn(s.y, v.y);
++        s.z = __fadd_rn(s.z, v.z);
++        s.w = __fadd_rn(s.w, v.w);
++    }
++    uint2 u;
++    u.x = static_cast<uint32_t>(ar_f32_to_bf16(s.x)) | (static_cast<uint32_t>(ar_f32_to_bf16(s.y)) << 16);
++    u.y = static_cast<uint32_t>(ar_f32_to_bf16(s.z)) | (static_cast<uint32_t>(ar_f32_to_bf16(s.w)) << 16);
++    a.out[i] = u;
++}
++
++// Fused collective exchange + rank-order FP32 sum directly to BF16 output: skips 3 peer copy launches + sum_ranks roundtrip.
++inline void ar_exchange_sum_bf16(const g6::FabricDev& f, unsigned long long step, int c, const float* local_src, size_t n_elems, uint16_t* out_bf16, cudaStream_t st)
++{
++    const size_t bytes = n_elems * 4;
++    if (bytes == 0 || bytes % 16 || f.nr > INK2_AR_MAX_RANKS || c < 0 || c >= f.ncoll)
++        throw std::runtime_error("ink2::ar_exchange_sum_bf16: bytes, ranks or collective");
++    const int par = static_cast<int>(step & 1);
++    const size_t n16 = bytes / 16;
++    const unsigned grid = static_cast<unsigned>((n16 + 255) / 256);
++    k_ink2_ar_copy<<<grid, 256, 0, st>>>(reinterpret_cast<const uint4*>(local_src),
++                                         reinterpret_cast<uint4*>(f.send + g6::fab_send_off(f, par, c)), n16);
++    ArWait w{f, bytes, g6::coll_seq(step, c, f.ncoll), INK2_ERR_AR | (static_cast<unsigned>(c) << 8), par, c};
++    k_ink2_ar_ring_wait<<<1, 32, 0, st>>>(w);
++    ArSumArgs sa{};
++    sa.nr = f.nr;
++    sa.rank = f.rank;
++    sa.n4 = n16;
++    sa.out = reinterpret_cast<uint2*>(out_bf16);
++    for (int p = 0; p < f.nr; ++p)
++        sa.src[p] = (p == f.rank) ? reinterpret_cast<const float4*>(local_src)
++                                  : reinterpret_cast<const float4*>(f.recv + g6::fab_recv_off(f, par, c, p));
++    k_ink2_ar_sum_bf16<<<grid, 256, 0, st>>>(sa);
++}
+ }   // namespace ink2
+diff --git a/engine/kernels/ink2_moe.cuh b/engine/kernels/ink2_moe.cuh
+index 8586329..b2ad1be 100644
+--- a/engine/kernels/ink2_moe.cuh
++++ b/engine/kernels/ink2_moe.cuh
+@@ -313,6 +313,27 @@ __global__ void __launch_bounds__(256) k_combine(MoeArgs a)
+     a.out[i] = static_cast<uint16_t>(nv4::bf16_rne(s));
+ }
+ 
++// Vectorized FP32 expert combine for TP > 1: sums TK local expert partials in exact FP32 into out_f32 [M][H].
++__global__ void __launch_bounds__(256) k_combine_f32(MoeArgs a, float* __restrict__ out_f32)
++{
++    const size_t H4 = static_cast<size_t>(a.H) >> 2;
++    const size_t i4 = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
++    if (i4 >= static_cast<size_t>(a.M) * H4) return;
++    const int m = static_cast<int>(i4 / H4), n4 = static_cast<int>(i4 % H4);
++    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    const float4* __restrict__ yp4 = reinterpret_cast<const float4*>(a.ypart);
++    for (int k = 0; k < a.TK; ++k)
++    {
++        const size_t row = static_cast<size_t>(a.plan.tok_slot[m * a.TK + k]) * 8 + a.plan.tok_col[m * a.TK + k];
++        const float4 v = yp4[row * H4 + n4];
++        s.x = __fadd_rn(s.x, v.x);
++        s.y = __fadd_rn(s.y, v.y);
++        s.z = __fadd_rn(s.z, v.z);
++        s.w = __fadd_rn(s.w, v.w);
++    }
++    reinterpret_cast<float4*>(out_f32)[i4] = s;
++}
++
+ // x [M][H] BF16 and a built plan -> a.out. NE sizes the grids only.
+ template <class F, int NT>
+ inline void moe_run(const MoeArgs& a, const uint16_t* x, int NE, cudaStream_t st)
+@@ -325,6 +346,18 @@ inline void moe_run(const MoeArgs& a, const uint16_t* x, int NE, cudaStream_t st
+     k_fc2<F, NT><<<dim3(ms, (a.H / 16 + CW2 - 1) / CW2), CW2 * 32, 0, st>>>(a);
+     k_combine<<<static_cast<unsigned>((static_cast<size_t>(a.M) * a.H + 255) / 256), 256, 0, st>>>(a);
+ }
++// TP > 1 path: skips wasted BF16 k_combine and sums TK picks in exact FP32 into out_f32 [M][H].
++template <class F, int NT, class ProfT = void*>
++inline void moe_run_f32(const MoeArgs& a, const uint16_t* x, int NE, float* out_f32, cudaStream_t st)
++{
++    if (a.M < 1 || a.H % 64 || a.I % 64 || a.TK < 1 || a.TK > MAX_TK) throw std::runtime_error("ink2 moe: M < 1, H % 64, I % 64 or TK > 8");
++    const int ms = plan_max_slots(a.M, a.TK, NE), mt = plan_max_tiles(a.M, a.TK, NE);
++    quant_rows<F>(x, a.M, a.H, nullptr, 0, a.xq, a.xs, a.x_outer, st);
++    k_fc1<F, NT><<<dim3(ms, (a.I / 16 + CW1 - 1) / CW1), CW1 * 32, 0, st>>>(a);
++    quant_rows<F>(a.act, mt * 8, a.I, a.plan.counts + 1, 8, a.aq, a.as, a.a_outer, st);
++    k_fc2<F, NT><<<dim3(ms, (a.H / 16 + CW2 - 1) / CW2), CW2 * 32, 0, st>>>(a);
++    k_combine_f32<<<static_cast<unsigned>((static_cast<size_t>(a.M) * (a.H >> 2) + 255) / 256), 256, 0, st>>>(a, out_f32);
++}
+ // Decode: M <= 8, one tile per slot. ypart must be fp32 or BF16 as a.y_bf16 says.
+ template <class F>
+ inline void moe_decode(const MoeArgs& a, const uint16_t* x, int NE, cudaStream_t st)
+diff --git a/engine/runtime/ink2_m4.cu b/engine/runtime/ink2_m4.cu
+index 8e83c26..ab700aa 100644
+--- a/engine/runtime/ink2_m4.cu
++++ b/engine/runtime/ink2_m4.cu
+@@ -80,6 +80,10 @@ struct Wire
+         cnext = 0;
+     }
+     void fast_dev(float* parts, size_t bytes) { ink2::ar_exchange(f, step, cnext++, reinterpret_cast<char*>(parts), bytes, 0); }
++    void fast_dev_sum(const float* local_src, size_t n_elems, uint16_t* out_bf16)
++    {
++        ink2::ar_exchange_sum_bf16(f, step, cnext++, local_src, n_elems, out_bf16, 0);
++    }
+     void fast_host(uint8_t* parts, size_t bytes)
+     {
+         INK2RT_CK(cudaStreamSynchronize(0));   // the device's collectives are before this one
+@@ -301,6 +305,7 @@ int main(int argc, char** argv)
+             e.step_begin = [&w](const std::vector<uint32_t>& sizes) { w.fast_begin(sizes); };
+             e.step_end = [&w]() { w.fast_end(); };
+             e.gather = [&w](int, float* parts, size_t bytes) { w.fast_dev(parts, bytes); };
++            e.gather_sum = [&w](int, const float* local_src, size_t n_elems, uint16_t* out_bf16) { w.fast_dev_sum(local_src, n_elems, out_bf16); };
+             e.gather_head = [&w](int, uint8_t* parts, size_t bytes) { w.fast_host(parts, bytes); };
+         }
+         else
+diff --git a/engine/runtime/ink2_prof.cuh b/engine/runtime/ink2_prof.cuh
+index 4422a30..fb0cde5 100644
+--- a/engine/runtime/ink2_prof.cuh
++++ b/engine/runtime/ink2_prof.cuh
+@@ -36,6 +36,8 @@ enum ProfStage
+     PS_MTP_BASE_LM,
+     PS_MTP_RNN_FOLD,
+     PS_MTP_HEAD_PACK,
++    PS_FABRIC_ATTN,
++    PS_FABRIC_MOE,
+     PS_COUNT
+ };
+ 
+@@ -67,6 +69,8 @@ inline const char* prof_stage_name(int s)
+         "mtp_base_lm",
+         "mtp_rnn_fold",
+         "mtp_head_pack",
++        "fabric_attn",
++        "fabric_moe",
+     };
+     return (s >= 0 && s < PS_COUNT) ? kNames[s] : "unknown";
+ }
+diff --git a/engine/runtime/ink2_step.cuh b/engine/runtime/ink2_step.cuh
+index 228392b..99b351a 100644
+--- a/engine/runtime/ink2_step.cuh
++++ b/engine/runtime/ink2_step.cuh
+@@ -680,6 +680,7 @@ public:
+     // Exchange with the other ranks (ink2_m4.cu). coll: the collective of the step, 2 per layer then the head.
+     // parts: [nr][bytes] with this rank's share at index rank0; on return every rank's share is in place.
+     std::function<void(int coll, float* dev_parts, size_t bytes)> gather;
++    std::function<void(int coll, const float* local_dev, size_t n_elems, uint16_t* out_bf16)> gather_sum;
+     std::function<void(int coll, uint8_t* host_parts, size_t bytes)> gather_head;
+     // Options::fast_allreduce (ink2_m4.cu sets both or neither): the collectives of one forward, or of one mtp_draft,
+     // are one fabric step. step_begin gets the bytes of its collectives in order, before the first gather; step_end
+@@ -691,7 +692,7 @@ public:
+ 
+     int collectives() const { return 2 * static_cast<int>(L.size()) + 1; }
+     size_t attn_bytes(int M) const { return static_cast<size_t>(M) * c.H * 4; }
+-    size_t moe_bytes(int M) const { return static_cast<size_t>(M) * c.TK * c.H * 4; }
++    size_t moe_bytes(int M) const { return static_cast<size_t>(M) * c.H * 4; }
+     size_t head_bytes(int M) const { return static_cast<size_t>(M) * head_row_bytes(o.nc); }
+     // the largest share of one collective, for the fabric's slots
+     size_t max_bytes() const
+@@ -921,7 +922,7 @@ public:
+             gate_sf = dalloc<float>(mh);
+             gate_sm = dalloc<float>(mh);
+         }
+-        part_stride = static_cast<size_t>(o.max_rows) * c.TK * c.H;
++        part_stride = static_cast<size_t>(o.max_rows) * c.H;
+         parts = o.nr > 1 ? dalloc<float>(static_cast<size_t>(o.nr) * part_stride) : nullptr;
+         host_logits.resize(static_cast<size_t>(head_cap_rows) * vr);
+         head_parts.resize(static_cast<size_t>(o.nr) * head_bytes(o.max_rows));
+@@ -1110,7 +1111,7 @@ public:
+             for (size_t j = 0; j < L.size(); ++j)
+             {
+                 sz.push_back(static_cast<uint32_t>(n * 4));
+-                sz.push_back(static_cast<uint32_t>(n * c.TK * 4));
++                sz.push_back(static_cast<uint32_t>(n * 4));
+             }
+             if (samples) sz.push_back(static_cast<uint32_t>((head_bytes(M) + 7) / 8 * 8));
+             step_begin(sz);
+@@ -1368,8 +1369,13 @@ public:
+                 }
+                 if (T > 1)
+                 {
+-                    if (gather) gather(2 * ji, parts, n * 4);
+-                    ink2::sum_ranks(parts, T, n, att_dst, st);
++                    ink2::ProfScope _ps(pf, ink2::PS_FABRIC_ATTN, st);
++                    if (gather_sum && o.nloc == 1) gather_sum(2 * ji, parts + static_cast<size_t>(o.rank0) * n, n, att_dst);
++                    else
++                    {
++                        if (gather) gather(2 * ji, parts, n * 4);
++                        ink2::sum_ranks(parts, T, n, att_dst, st);
++                    }
+                 }
+                 {
+                     ink2::ProfScope _ps(pf, ink2::PS_POST_ATTN_SCONV_RES, st);
+@@ -1866,8 +1872,12 @@ public:
+                     }
+                     if (T > 1)
+                     {
+-                        if (gather) gather(coll++, mtp_parts, n * 4);
+-                        ink2::sum_ranks(mtp_parts, T, n, m_red, st);
++                        if (gather_sum && o.nloc == 1) gather_sum(coll++, mtp_parts + static_cast<size_t>(o.rank0) * n, n, m_red);
++                        else
++                        {
++                            if (gather) gather(coll++, mtp_parts, n * 4);
++                            ink2::sum_ranks(mtp_parts, T, n, m_red, st);
++                        }
+                     }
+                     ink2::add_bf16(m_res, m_red, m_res, n, st);
+                     ink2::rmsnorm(m_res, y.post_norm, m_x, MB, H, st);
+@@ -1903,8 +1913,12 @@ public:
+                     }
+                     if (T > 1)
+                     {
+-                        if (gather) gather(coll++, mtp_parts, n * 4);
+-                        ink2::sum_ranks(mtp_parts, T, n, m_red, st);
++                        if (gather_sum && o.nloc == 1) gather_sum(coll++, mtp_parts + static_cast<size_t>(o.rank0) * n, n, m_red);
++                        else
++                        {
++                            if (gather) gather(coll++, mtp_parts, n * 4);
++                            ink2::sum_ranks(mtp_parts, T, n, m_red, st);
++                        }
+                     }
+                     ink2::add_bf16(m_res, m_red, m_res, n, st);
+                 }
+@@ -2895,31 +2909,70 @@ private:
+             ta.wide = x.tr3_wide;
+             ink2::tr3::moe_tr3(ta, cb, c.NE, st, pf);
+             if (T == 1) return;
+-            PickArgs pa{static_cast<const float*>(mw[i].ypart), w0.plan, M, c.H, c.TK, parts + static_cast<size_t>(o.rank0 + i) * picks};
+-            k_ink2rt_picks<<<ink2::cells_grid(picks), 256, 0, st>>>(pa);
++            ink2::MoeArgs ma = mw[i].args(nullptr, nullptr, nullptr, nullptr, M, scratch);
++            ma.plan = w0.plan;
++            ink2::k_combine_f32<<<static_cast<unsigned>((static_cast<size_t>(M) * (c.H >> 2) + 255) / 256), 256, 0, st>>>(
++                ma, parts + static_cast<size_t>(o.rank0 + i) * (static_cast<size_t>(M) * c.H));
++        }
++        const size_t mn = static_cast<size_t>(M) * c.H;
++        {
++            ink2::ProfScope _ps(pf, ink2::PS_FABRIC_MOE, st);
++            if (gather_sum && o.nloc == 1) gather_sum(2 * j + 1, parts + static_cast<size_t>(o.rank0) * mn, mn, mo_dst);
++            else
++            {
++                if (gather) gather(2 * j + 1, parts, mn * 4);
++                ink2::sum_ranks(parts, T, mn, mo_dst, st);
++            }
+         }
+-        if (gather) gather(2 * j + 1, parts, picks * 4);
+-        k_ink2rt_pick_sum<<<ink2::cells_grid(static_cast<size_t>(M) * c.H), 256, 0, st>>>(parts, T, picks, M, c.H, c.TK, mo_dst);
+     }
+     template <class F> void moe(Layer& s, int j, uint16_t* mo_dst, cudaStream_t st = 0)
+     {
+         ink2::Work& w0 = mw[0];
+         const int T = o.nr;
+-        ink2::route(xm, s.router_w, s.router_bias, M, c.H, c.NE, c.TK, c.route_scale, w0.score, w0.idx, w0.wt, w0.plan, st);
+-        const size_t picks = static_cast<size_t>(M) * c.TK * c.H;
++        auto* pf = prof.enabled ? &prof : nullptr;
++        {
++            ink2::ProfScope _ps(pf, ink2::PS_ROUTER, st);
++            ink2::route(xm, s.router_w, s.router_bias, M, c.H, c.NE, c.TK, c.route_scale, w0.score, w0.idx, w0.wt, w0.plan, st);
++        }
++        const size_t mn = static_cast<size_t>(M) * c.H;
+         for (int i = 0; i < o.nloc; ++i)
+         {
+             const RankPart& x = s.rk[i];
+             ink2::MoeArgs ma = mw[i].args(x.fc1, x.fc2, x.s1, x.s2, M, T == 1 ? mo_dst : scratch);
+             ma.plan = w0.plan;   // one routing for every rank
+-            if (M <= 8) ink2::moe_decode<F>(ma, xm, c.NE, st);
+-            else ink2::moe_prefill<F>(ma, xm, c.NE, st);
+-            if (T == 1) return;
+-            PickArgs pa{static_cast<const float*>(mw[i].ypart), w0.plan, M, c.H, c.TK, parts + static_cast<size_t>(o.rank0 + i) * picks};
+-            k_ink2rt_picks<<<ink2::cells_grid(picks), 256, 0, st>>>(pa);
++            const int ms = ink2::plan_max_slots(ma.M, ma.TK, c.NE), mt = ink2::plan_max_tiles(ma.M, ma.TK, c.NE);
++            {
++                ink2::ProfScope _ps(pf, ink2::PS_MOE_FC1, st);
++                ink2::quant_rows<F>(xm, ma.M, ma.H, nullptr, 0, ma.xq, ma.xs, ma.x_outer, st);
++                if (M <= 8) ink2::k_fc1<F, 1><<<dim3(ms, (ma.I / 16 + ink2::CW1 - 1) / ink2::CW1), ink2::CW1 * 32, 0, st>>>(ma);
++                else ink2::k_fc1<F, 4><<<dim3(ms, (ma.I / 16 + ink2::CW1 - 1) / ink2::CW1), ink2::CW1 * 32, 0, st>>>(ma);
++            }
++            {
++                ink2::ProfScope _ps(pf, ink2::PS_MOE_FC2, st);
++                ink2::quant_rows<F>(ma.act, mt * 8, ma.I, ma.plan.counts + 1, 8, ma.aq, ma.as, ma.a_outer, st);
++                if (M <= 8) ink2::k_fc2<F, 1><<<dim3(ms, (ma.H / 16 + ink2::CW2 - 1) / ink2::CW2), ink2::CW2 * 32, 0, st>>>(ma);
++                else ink2::k_fc2<F, 4><<<dim3(ms, (ma.H / 16 + ink2::CW2 - 1) / ink2::CW2), ink2::CW2 * 32, 0, st>>>(ma);
++            }
++            {
++                ink2::ProfScope _ps(pf, ink2::PS_MOE_COMBINE, st);
++                if (T == 1)
++                {
++                    ink2::k_combine<<<static_cast<unsigned>((mn + 255) / 256), 256, 0, st>>>(ma);
++                    return;
++                }
++                ink2::k_combine_f32<<<static_cast<unsigned>((static_cast<size_t>(M) * (c.H >> 2) + 255) / 256), 256, 0, st>>>(
++                    ma, parts + static_cast<size_t>(o.rank0 + i) * mn);
++            }
++        }
++        {
++            ink2::ProfScope _ps(pf, ink2::PS_FABRIC_MOE, st);
++            if (gather_sum && o.nloc == 1) gather_sum(2 * j + 1, parts + static_cast<size_t>(o.rank0) * mn, mn, mo_dst);
++            else
++            {
++                if (gather) gather(2 * j + 1, parts, mn * 4);
++                ink2::sum_ranks(parts, T, mn, mo_dst, st);
++            }
+         }
+-        if (gather) gather(2 * j + 1, parts, picks * 4);
+-        k_ink2rt_pick_sum<<<ink2::cells_grid(static_cast<size_t>(M) * c.H), 256, 0, st>>>(parts, T, picks, M, c.H, c.TK, mo_dst);
+     }
+ 
+     std::vector<std::unique_ptr<Image>> img;
+-- 
+2.55.0
+

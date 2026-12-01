@@ -1,0 +1,409 @@
+From aeab34ba6d291a14d912d63ac44e00ecb88616a3 Mon Sep 17 00:00:00 2001
+From: Platform Q AI <noreply@platformq.ai>
+Date: Tue, 1 Dec 2026 19:01:52 +0000
+Subject: [PATCH 05/10] perf(ink2): NT=8 MoE prefill, dead-col skip, zero-copy
+ direct RDMA send, TP=4 INT8 MTP wo/down
+
+---
+ engine/kernels/ink2_fabric.cuh   | 23 ++++++++++++
+ engine/kernels/ink2_moe.cuh      | 18 ++++++----
+ engine/kernels/ink2_norm_res.cuh | 61 ++++++++++++++++++++------------
+ engine/kernels/nvfp4.cuh         |  7 ++--
+ engine/runtime/ink2_m4.cu        | 10 ++++++
+ engine/runtime/ink2_step.cuh     | 44 ++++++++++++++++-------
+ 6 files changed, 119 insertions(+), 44 deletions(-)
+
+diff --git a/engine/kernels/ink2_fabric.cuh b/engine/kernels/ink2_fabric.cuh
+index 83462e8..37549ef 100644
+--- a/engine/kernels/ink2_fabric.cuh
++++ b/engine/kernels/ink2_fabric.cuh
+@@ -154,4 +154,27 @@ inline void ar_exchange_sum_bf16(const g6::FabricDev& f, unsigned long long step
+                                   : reinterpret_cast<const float4*>(f.recv + g6::fab_recv_off(f, par, c, p));
+     k_ink2_ar_sum_bf16<<<grid, 256, 0, st>>>(sa);
+ }
++
++// Zero-copy direct-to-f.send exchange + rank-order FP32 sum -> BF16: caller already wrote its local FP32 partial
++// directly into f.send + fab_send_off(f, step & 1, c), eliminating k_ink2_ar_copy completely (100% bit-exact).
++inline void ar_exchange_sum_bf16_direct(const g6::FabricDev& f, unsigned long long step, int c, size_t n_elems, uint16_t* out_bf16, cudaStream_t st)
++{
++    const size_t bytes = n_elems * 4;
++    if (bytes == 0 || bytes % 16 || f.nr > INK2_AR_MAX_RANKS || c < 0 || c >= f.ncoll)
++        throw std::runtime_error("ink2::ar_exchange_sum_bf16_direct: bytes, ranks or collective");
++    const int par = static_cast<int>(step & 1);
++    const size_t n16 = bytes / 16;
++    const unsigned grid = static_cast<unsigned>((n16 + 255) / 256);
++    ArWait w{f, bytes, g6::coll_seq(step, c, f.ncoll), INK2_ERR_AR | (static_cast<unsigned>(c) << 8), par, c};
++    k_ink2_ar_ring_wait<<<1, 32, 0, st>>>(w);
++    ArSumArgs sa{};
++    sa.nr = f.nr;
++    sa.rank = f.rank;
++    sa.n4 = n16;
++    sa.out = reinterpret_cast<uint2*>(out_bf16);
++    const float4* own_send = reinterpret_cast<const float4*>(f.send + g6::fab_send_off(f, par, c));
++    for (int p = 0; p < f.nr; ++p)
++        sa.src[p] = (p == f.rank) ? own_send : reinterpret_cast<const float4*>(f.recv + g6::fab_recv_off(f, par, c, p));
++    k_ink2_ar_sum_bf16<<<grid, 256, 0, st>>>(sa);
++}
+ }   // namespace ink2
+diff --git a/engine/kernels/ink2_moe.cuh b/engine/kernels/ink2_moe.cuh
+index b2ad1be..f8d6a30 100644
+--- a/engine/kernels/ink2_moe.cuh
++++ b/engine/kernels/ink2_moe.cuh
+@@ -121,10 +121,11 @@ struct Mx8Frag
+ // ---------------------------------------------------------------------------------------------- MXFP8 quantizer
+ // One CTA per row, a thread per block of 32. x [rows][K] 16-bit cells -> xq [rows][K / 32][32] (Mx8Frag::xrec_byte),
+ // xs [rows][K / 32] u32 = the E8M0 byte. n_live / live_mul as in nv4::k_nv4_quant.
+-__global__ void __launch_bounds__(nv4::QT) k_mx8_quant(const uint16_t* x, int K, int in_bf16, const int* n_live, int live_mul, uint8_t* xq, u32* xs)
++__global__ void __launch_bounds__(nv4::QT) k_mx8_quant(const uint16_t* x, int K, int in_bf16, const int* n_live, int live_mul, uint8_t* xq, u32* xs, const int* tile_mask = nullptr)
+ {
+     const int row = blockIdx.x;
+     if (n_live && row >= *n_live * live_mul) return;
++    if (tile_mask && !((tile_mask[row >> 3] >> (row & 7)) & 1)) return;
+     const uint16_t* xr = x + static_cast<size_t>(row) * K;
+     const int NG = K / 32;
+     for (int b = threadIdx.x; b < NG; b += nv4::QT)
+@@ -153,17 +154,17 @@ __global__ void __launch_bounds__(nv4::QT) k_mx8_quant(const uint16_t* x, int K,
+         xs[blk] = s;
+     }
+ }
+-inline void mx8_quant(const void* x, int rows, int K, bool in_bf16, const int* n_live, int live_mul, uint8_t* xq, u32* xs, cudaStream_t st)
++inline void mx8_quant(const void* x, int rows, int K, bool in_bf16, const int* n_live, int live_mul, uint8_t* xq, u32* xs, cudaStream_t st, const int* tile_mask = nullptr)
+ {
+     if (rows < 1 || K % 32) throw std::runtime_error("ink2::mx8_quant: rows < 1 or K % 32");
+-    k_mx8_quant<<<rows, nv4::QT, 0, st>>>(static_cast<const uint16_t*>(x), K, in_bf16 ? 1 : 0, n_live, live_mul, xq, xs);
++    k_mx8_quant<<<rows, nv4::QT, 0, st>>>(static_cast<const uint16_t*>(x), K, in_bf16 ? 1 : 0, n_live, live_mul, xq, xs, tile_mask);
+ }
+ // BF16 rows in the activation format of F.
+ template <class F>
+-inline void quant_rows(const uint16_t* x, int rows, int K, const int* n_live, int live_mul, uint8_t* xq, u32* xs, float* x_outer, cudaStream_t st)
++inline void quant_rows(const uint16_t* x, int rows, int K, const int* n_live, int live_mul, uint8_t* xq, u32* xs, float* x_outer, cudaStream_t st, const int* tile_mask = nullptr)
+ {
+-    if constexpr (F::OUTER) nv4::quant(x, rows, K, true, nv4::ScaleRule::FourOverSixMae, nullptr, n_live, live_mul, xq, xs, x_outer, st);
+-    else mx8_quant(x, rows, K, true, n_live, live_mul, xq, xs, st);
++    if constexpr (F::OUTER) nv4::quant(x, rows, K, true, nv4::ScaleRule::FourOverSixMae, nullptr, n_live, live_mul, xq, xs, x_outer, st, tile_mask);
++    else mx8_quant(x, rows, K, true, n_live, live_mul, xq, xs, st, tile_mask);
+ }
+ 
+ // ---------------------------------------------------------------------------------------------- the experts
+@@ -231,10 +232,13 @@ __global__ void __launch_bounds__(CW1 * 32) k_fc1(MoeArgs a)
+         for (int t = 0; t < NT; ++t)
+             if (tg + t < nt)
+             {
++                const int tile = tile0 + tg + t, mask = a.plan.tile_mask[tile];
+                 #pragma unroll
+                 for (int j = 0; j < 4; ++j)
+                 {
+-                    const int row = (tile0 + tg + t) * 8 + 2 * c + (j & 1), i = ch * 16 + r + 8 * (j >> 1);
++                    const int col = 2 * c + (j & 1);
++                    if (!((mask >> col) & 1)) continue;
++                    const int row = tile * 8 + col, i = ch * 16 + r + 8 * (j >> 1);
+                     float sc = 1.0f;
+                     if constexpr (F::OUTER) sc = a.s1[e] * a.x_outer[a.plan.tile_tok[row]];
+                     a.act[static_cast<size_t>(row) * a.I + i] = static_cast<uint16_t>(swiglu(ag[t][j] * sc, au[t][j] * sc));
+diff --git a/engine/kernels/ink2_norm_res.cuh b/engine/kernels/ink2_norm_res.cuh
+index 493f83e..9d12760 100644
+--- a/engine/kernels/ink2_norm_res.cuh
++++ b/engine/kernels/ink2_norm_res.cuh
+@@ -1100,9 +1100,9 @@ __device__ __forceinline__ u32 i8x2_lut(const uint16_t* lut, u32 pair16)
+ 
+ // Fast 128B-line uint4 + smem-LUT INT8 Tensor Core GEMM (K % 128 == 0).
+ // Drafter-only (mtp_body + mtp_base_lm); trunk always uses 100% exact BF16 weights.
+-template <int NT, int RW_CTA = RW>
++template <int NT, int RW_CTA = RW, typename OutT = uint16_t>
+ __global__ void __launch_bounds__(RW_CTA * 32) k_ink2_gemm_c128_i8_k128(const uint16_t* __restrict__ x, const int8_t* __restrict__ w_i8,
+-                                                                        const float* __restrict__ scales, int M, int K, int N, uint16_t* __restrict__ y)
++                                                                        const float* __restrict__ scales, int M, int K, int N, OutT* __restrict__ y)
+ {
+     __shared__ alignas(16) uint32_t sm_w[RW_CTA][16][68];
+     __shared__ uint16_t s_lut[256];
+@@ -1174,7 +1174,9 @@ __global__ void __launch_bounds__(RW_CTA * 32) k_ink2_gemm_c128_i8_k128(const ui
+             const int m = m0 + t * 8 + 2 * c + (j & 1), n = n0 + r + 8 * (j >> 1);
+             if (m >= M || n >= N) continue;
+             const float sc = (j < 2) ? sc0 : sc1;
+-            y[static_cast<size_t>(m) * N + n] = bf16(acc[t][j] * sc);
++            const float val = acc[t][j] * sc;
++            if constexpr (sizeof(OutT) == 4) y[static_cast<size_t>(m) * N + n] = val;
++            else y[static_cast<size_t>(m) * N + n] = bf16(val);
+         }
+ }
+ 
+@@ -1259,8 +1261,9 @@ __global__ void __launch_bounds__(32) k_ink2_gemm_c128_i8_splitk(const uint16_t*
+         }
+ }
+ 
++template <typename OutT = uint16_t>
+ __global__ void __launch_bounds__(256) k_ink2_splitk_reduce_i8(const float* __restrict__ partial, const float* __restrict__ scales,
+-                                                               uint16_t* __restrict__ y, int M, int N, int SK)
++                                                               OutT* __restrict__ y, int M, int N, int SK)
+ {
+     const size_t mn = static_cast<size_t>(M) * N;
+     const size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+@@ -1268,7 +1271,9 @@ __global__ void __launch_bounds__(256) k_ink2_splitk_reduce_i8(const float* __re
+     float z = partial[i];
+     for (int s = 1; s < SK; ++s) z += partial[static_cast<size_t>(s) * mn + i];
+     const int n = static_cast<int>(i % N);
+-    y[i] = bf16(z * __ldg(scales + n));
++    const float val = z * __ldg(scales + n);
++    if constexpr (sizeof(OutT) == 4) y[i] = val;
++    else y[i] = bf16(val);
+ }
+ 
+ // Multi-target 128B-line uint4 + smem-LUT INT8 Tensor Core GEMM (drafter-only: mtp_body qkv & gate/up).
+@@ -1376,9 +1381,9 @@ __global__ void __launch_bounds__(RW_CTA * 32) k_ink2_gemm_multi_c128_i8_k128(co
+ }
+ 
+ // Drafter-only INT8 per-row 64B-coalesced Tensor Core GEMM (fallback when K % 128 != 0).
+-template <int NT, int RW_CTA = RW>
++template <int NT, int RW_CTA = RW, typename OutT = uint16_t>
+ __global__ void __launch_bounds__(RW_CTA * 32) k_ink2_gemm_c128_i8(const uint16_t* __restrict__ x, const int8_t* __restrict__ w_i8,
+-                                                                   const float* __restrict__ scales, int M, int K, int N, uint16_t* __restrict__ y)
++                                                                   const float* __restrict__ scales, int M, int K, int N, OutT* __restrict__ y)
+ {
+     __shared__ alignas(16) uint32_t sm_w[RW_CTA][16][36];
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+@@ -1437,11 +1442,14 @@ __global__ void __launch_bounds__(RW_CTA * 32) k_ink2_gemm_c128_i8(const uint16_
+             const int m = m0 + t * 8 + 2 * c + (j & 1), n = n0 + r + 8 * (j >> 1);
+             if (m >= M || n >= N) continue;
+             const float sc = (j < 2) ? sc0 : sc1;
+-            y[static_cast<size_t>(m) * N + n] = bf16(acc[t][j] * sc);
++            const float val = acc[t][j] * sc;
++            if constexpr (sizeof(OutT) == 4) y[static_cast<size_t>(m) * N + n] = val;
++            else y[static_cast<size_t>(m) * N + n] = bf16(val);
+         }
+ }
+ 
+-inline void gemm_bf16_i8(const uint16_t* x, const int8_t* w_i8, const float* scales, int M, int K, int N, uint16_t* y, cudaStream_t st)
++template <typename OutT>
++inline void gemm_i8_impl(const uint16_t* x, const int8_t* w_i8, const float* scales, int M, int K, int N, OutT* y, cudaStream_t st)
+ {
+     if ((K % 128 == 0) && ((reinterpret_cast<uintptr_t>(w_i8) & 15u) == 0))
+     {
+@@ -1457,27 +1465,36 @@ inline void gemm_bf16_i8(const uint16_t* x, const int8_t* w_i8, const float* sca
+                 else if (M <= 16) k_ink2_gemm_c128_i8_splitk<2><<<dim3(gx1, 1, static_cast<unsigned>(sk)), 32, 0, st>>>(x, w_i8, M, K, N, sk, pbuf);
+                 else if (M <= 32) k_ink2_gemm_c128_i8_splitk<4><<<dim3(gx1, 1, static_cast<unsigned>(sk)), 32, 0, st>>>(x, w_i8, M, K, N, sk, pbuf);
+                 else k_ink2_gemm_c128_i8_splitk<8><<<dim3(gx1, 1, static_cast<unsigned>(sk)), 32, 0, st>>>(x, w_i8, M, K, N, sk, pbuf);
+-                k_ink2_splitk_reduce_i8<<<cells_grid(static_cast<size_t>(M) * N), 256, 0, st>>>(pbuf, scales, y, M, N, sk);
++                k_ink2_splitk_reduce_i8<OutT><<<cells_grid(static_cast<size_t>(M) * N), 256, 0, st>>>(pbuf, scales, y, M, N, sk);
+                 return;
+             }
+-            if (M <= 8) k_ink2_gemm_c128_i8_k128<1, 1><<<dim3(gx1, 1), 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
+-            else if (M <= 16) k_ink2_gemm_c128_i8_k128<2, 1><<<dim3(gx1, 1), 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
+-            else if (M <= 32) k_ink2_gemm_c128_i8_k128<4, 1><<<dim3(gx1, 1), 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
+-            else k_ink2_gemm_c128_i8_k128<8, 1><<<dim3(gx1, 1), 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
++            if (M <= 8) k_ink2_gemm_c128_i8_k128<1, 1, OutT><<<dim3(gx1, 1), 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
++            else if (M <= 16) k_ink2_gemm_c128_i8_k128<2, 1, OutT><<<dim3(gx1, 1), 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
++            else if (M <= 32) k_ink2_gemm_c128_i8_k128<4, 1, OutT><<<dim3(gx1, 1), 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
++            else k_ink2_gemm_c128_i8_k128<8, 1, OutT><<<dim3(gx1, 1), 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
+             return;
+         }
+         const unsigned gx = static_cast<unsigned>((N + 16 * RW - 1) / (16 * RW));
+-        if (M <= 8) k_ink2_gemm_c128_i8_k128<1><<<dim3(gx, 1), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
+-        else if (M <= 16) k_ink2_gemm_c128_i8_k128<2><<<dim3(gx, 1), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
+-        else if (M <= 32) k_ink2_gemm_c128_i8_k128<4><<<dim3(gx, 1), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
+-        else k_ink2_gemm_c128_i8_k128<8><<<dim3(gx, (M + 63) / 64), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
++        if (M <= 8) k_ink2_gemm_c128_i8_k128<1, RW, OutT><<<dim3(gx, 1), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
++        else if (M <= 16) k_ink2_gemm_c128_i8_k128<2, RW, OutT><<<dim3(gx, 1), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
++        else if (M <= 32) k_ink2_gemm_c128_i8_k128<4, RW, OutT><<<dim3(gx, 1), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
++        else k_ink2_gemm_c128_i8_k128<8, RW, OutT><<<dim3(gx, (M + 63) / 64), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
+         return;
+     }
+     const unsigned gx = static_cast<unsigned>((N + 16 * RW - 1) / (16 * RW));
+-    if (M <= 8) k_ink2_gemm_c128_i8<1><<<dim3(gx, 1), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
+-    else if (M <= 16) k_ink2_gemm_c128_i8<2><<<dim3(gx, 1), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
+-    else if (M <= 32) k_ink2_gemm_c128_i8<4><<<dim3(gx, 1), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
+-    else k_ink2_gemm_c128_i8<8><<<dim3(gx, (M + 63) / 64), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
++    if (M <= 8) k_ink2_gemm_c128_i8<1, RW, OutT><<<dim3(gx, 1), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
++    else if (M <= 16) k_ink2_gemm_c128_i8<2, RW, OutT><<<dim3(gx, 1), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
++    else if (M <= 32) k_ink2_gemm_c128_i8<4, RW, OutT><<<dim3(gx, 1), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
++    else k_ink2_gemm_c128_i8<8, RW, OutT><<<dim3(gx, (M + 63) / 64), RW * 32, 0, st>>>(x, w_i8, scales, M, K, N, y);
++}
++
++inline void gemm_bf16_i8(const uint16_t* x, const int8_t* w_i8, const float* scales, int M, int K, int N, uint16_t* y, cudaStream_t st)
++{
++    gemm_i8_impl<uint16_t>(x, w_i8, scales, M, K, N, y, st);
++}
++inline void gemm_f32_i8(const uint16_t* x, const int8_t* w_i8, const float* scales, int M, int K, int N, float* y, cudaStream_t st)
++{
++    gemm_i8_impl<float>(x, w_i8, scales, M, K, N, y, st);
+ }
+ 
+ inline void gemm_multi_bf16_i8(const uint16_t* x, const GemmTargetI8* targets, int nt, int M, int K, cudaStream_t st)
+diff --git a/engine/kernels/nvfp4.cuh b/engine/kernels/nvfp4.cuh
+index c4e515c..58ab1a7 100644
+--- a/engine/kernels/nvfp4.cuh
++++ b/engine/kernels/nvfp4.cuh
+@@ -312,10 +312,11 @@ enum { O_F16 = 0, O_BF16 = 1, O_F32 = 2 };
+ // caller can launch the largest grid before the row count is known on the host.
+ constexpr int QT = 256;
+ __global__ void __launch_bounds__(QT) k_nv4_quant(const uint16_t* x, int K, int in_bf16, int four_six, const float* fixed_outer,
+-                                                  const int* n_live, int live_mul, uint8_t* xq, u32* xs, float* x_outer)
++                                                  const int* n_live, int live_mul, uint8_t* xq, u32* xs, float* x_outer, const int* tile_mask = nullptr)
+ {
+     const int row = blockIdx.x, tid = threadIdx.x;
+     if (n_live && row >= *n_live * live_mul) return;
++    if (tile_mask && !((tile_mask[row >> 3] >> (row & 7)) & 1)) return;
+     const uint16_t* xr = x + static_cast<size_t>(row) * K;
+     __shared__ float red[QT / 32];
+     float outer;
+@@ -365,11 +366,11 @@ __global__ void __launch_bounds__(QT) k_nv4_quant(const uint16_t* x, int K, int
+ 
+ // rows x K cells -> xq [rows][K / 64][32], xs [rows][K / 64], x_outer [rows].
+ inline void quant(const void* x, int rows, int K, bool in_bf16, ScaleRule rule, const float* fixed_outer, const int* n_live, int live_mul,
+-                  uint8_t* xq, u32* xs, float* x_outer, cudaStream_t st)
++                  uint8_t* xq, u32* xs, float* x_outer, cudaStream_t st, const int* tile_mask = nullptr)
+ {
+     if (rows < 1 || K % 64) throw std::runtime_error("nv4::quant: rows < 1 or K % 64");
+     k_nv4_quant<<<rows, QT, 0, st>>>(static_cast<const uint16_t*>(x), K, in_bf16 ? 1 : 0, rule == ScaleRule::FourOverSixMae ? 1 : 0, fixed_outer,
+-                                     n_live, live_mul, xq, xs, x_outer);
++                                     n_live, live_mul, xq, xs, x_outer, tile_mask);
+ }
+ 
+ // ---------------------------------------------------------------------------------------------- dense kernels
+diff --git a/engine/runtime/ink2_m4.cu b/engine/runtime/ink2_m4.cu
+index ab700aa..fd34851 100644
+--- a/engine/runtime/ink2_m4.cu
++++ b/engine/runtime/ink2_m4.cu
+@@ -84,6 +84,14 @@ struct Wire
+     {
+         ink2::ar_exchange_sum_bf16(f, step, cnext++, local_src, n_elems, out_bf16, 0);
+     }
++    float* fast_send_slot()
++    {
++        return reinterpret_cast<float*>(f.send + g6::fab_send_off(f, static_cast<int>(step & 1), cnext));
++    }
++    void fast_dev_sum_direct(size_t n_elems, uint16_t* out_bf16)
++    {
++        ink2::ar_exchange_sum_bf16_direct(f, step, cnext++, n_elems, out_bf16, 0);
++    }
+     void fast_host(uint8_t* parts, size_t bytes)
+     {
+         INK2RT_CK(cudaStreamSynchronize(0));   // the device's collectives are before this one
+@@ -306,6 +314,8 @@ int main(int argc, char** argv)
+             e.step_end = [&w]() { w.fast_end(); };
+             e.gather = [&w](int, float* parts, size_t bytes) { w.fast_dev(parts, bytes); };
+             e.gather_sum = [&w](int, const float* local_src, size_t n_elems, uint16_t* out_bf16) { w.fast_dev_sum(local_src, n_elems, out_bf16); };
++            e.send_slot = [&w]() { return w.fast_send_slot(); };
++            e.gather_sum_direct = [&w](int, size_t n_elems, uint16_t* out_bf16) { w.fast_dev_sum_direct(n_elems, out_bf16); };
+             e.gather_head = [&w](int, uint8_t* parts, size_t bytes) { w.fast_host(parts, bytes); };
+         }
+         else
+diff --git a/engine/runtime/ink2_step.cuh b/engine/runtime/ink2_step.cuh
+index 99b351a..477b67a 100644
+--- a/engine/runtime/ink2_step.cuh
++++ b/engine/runtime/ink2_step.cuh
+@@ -681,6 +681,8 @@ public:
+     // parts: [nr][bytes] with this rank's share at index rank0; on return every rank's share is in place.
+     std::function<void(int coll, float* dev_parts, size_t bytes)> gather;
+     std::function<void(int coll, const float* local_dev, size_t n_elems, uint16_t* out_bf16)> gather_sum;
++    std::function<float*()> send_slot;
++    std::function<void(int coll, size_t n_elems, uint16_t* out_bf16)> gather_sum_direct;
+     std::function<void(int coll, uint8_t* host_parts, size_t bytes)> gather_head;
+     // Options::fast_allreduce (ink2_m4.cu sets both or neither): the collectives of one forward, or of one mtp_draft,
+     // are one fabric step. step_begin gets the bytes of its collectives in order, before the first gather; step_end
+@@ -1363,14 +1365,16 @@ public:
+                         wk_run.vp = shared_aw[static_cast<size_t>(i)].vp;
+                         wk_run.kv_new = shared_aw[static_cast<size_t>(i)].kv_new;
+                     }
+-                    float* part_out = (T == 1) ? nullptr : (parts + static_cast<size_t>(o.rank0 + i) * n);
++                    const bool direct_send = (T > 1 && o.nloc == 1 && send_slot && gather_sum_direct);
++                    float* part_out = (T == 1) ? nullptr : (direct_send ? send_slot() : (parts + static_cast<size_t>(o.rank0 + i) * n));
+                     ink2::attn_forward(x.g, x.aw, x.as, wk_run, rw, rh.max_pos, qi, split_kv ? ki : qi, split_kv ? vi : qi, M, T == 1 ? att_dst : nullptr,
+                                        part_out, st, tc, pf, T == 1 ? &x.mx8_aw : nullptr, glob_span, dec_grp_rows);
+                 }
+                 if (T > 1)
+                 {
+                     ink2::ProfScope _ps(pf, ink2::PS_FABRIC_ATTN, st);
+-                    if (gather_sum && o.nloc == 1) gather_sum(2 * ji, parts + static_cast<size_t>(o.rank0) * n, n, att_dst);
++                    if (send_slot && gather_sum_direct && o.nloc == 1) gather_sum_direct(2 * ji, n, att_dst);
++                    else if (gather_sum && o.nloc == 1) gather_sum(2 * ji, parts + static_cast<size_t>(o.rank0) * n, n, att_dst);
+                     else
+                     {
+                         if (gather) gather(2 * ji, parts, n * 4);
+@@ -1868,11 +1872,17 @@ public:
+                             if (x.wo_i8 != nullptr && MB <= 64) ink2::gemm_bf16_i8(w.og, x.wo_i8, x.wo_sc, MB, nq, H, m_red, st);
+                             else ink2::gemm_bf16(w.og, x.wo, MB, nq, H, m_red, st);
+                         }
+-                        else ink2::gemm_f32(w.og, x.wo, MB, nq, H, mtp_parts + static_cast<size_t>(o.rank0 + i) * n, st);
++                        else
++                        {
++                            float* dst_p = (o.nloc == 1 && send_slot && gather_sum_direct) ? send_slot() : (mtp_parts + static_cast<size_t>(o.rank0 + i) * n);
++                            if (x.wo_i8 != nullptr && MB <= 64) ink2::gemm_f32_i8(w.og, x.wo_i8, x.wo_sc, MB, nq, H, dst_p, st);
++                            else ink2::gemm_f32(w.og, x.wo, MB, nq, H, dst_p, st);
++                        }
+                     }
+                     if (T > 1)
+                     {
+-                        if (gather_sum && o.nloc == 1) gather_sum(coll++, mtp_parts + static_cast<size_t>(o.rank0) * n, n, m_red);
++                        if (send_slot && gather_sum_direct && o.nloc == 1) gather_sum_direct(coll++, n, m_red);
++                        else if (gather_sum && o.nloc == 1) gather_sum(coll++, mtp_parts + static_cast<size_t>(o.rank0) * n, n, m_red);
+                         else
+                         {
+                             if (gather) gather(coll++, mtp_parts, n * 4);
+@@ -1909,11 +1919,17 @@ public:
+                             if (x.down_i8 != nullptr && MB <= 64) ink2::gemm_bf16_i8(w.gate, x.down_i8, x.down_sc, MB, iw, H, m_red, st);
+                             else ink2::gemm_bf16(w.gate, x.down, MB, iw, H, m_red, st);
+                         }
+-                        else ink2::gemm_f32(w.gate, x.down, MB, iw, H, mtp_parts + static_cast<size_t>(o.rank0 + i) * n, st);
++                        else
++                        {
++                            float* dst_p = (o.nloc == 1 && send_slot && gather_sum_direct) ? send_slot() : (mtp_parts + static_cast<size_t>(o.rank0 + i) * n);
++                            if (x.down_i8 != nullptr && MB <= 64) ink2::gemm_f32_i8(w.gate, x.down_i8, x.down_sc, MB, iw, H, dst_p, st);
++                            else ink2::gemm_f32(w.gate, x.down, MB, iw, H, dst_p, st);
++                        }
+                     }
+                     if (T > 1)
+                     {
+-                        if (gather_sum && o.nloc == 1) gather_sum(coll++, mtp_parts + static_cast<size_t>(o.rank0) * n, n, m_red);
++                        if (send_slot && gather_sum_direct && o.nloc == 1) gather_sum_direct(coll++, n, m_red);
++                        else if (gather_sum && o.nloc == 1) gather_sum(coll++, mtp_parts + static_cast<size_t>(o.rank0) * n, n, m_red);
+                         else
+                         {
+                             if (gather) gather(coll++, mtp_parts, n * 4);
+@@ -2935,6 +2951,7 @@ private:
+             ink2::route(xm, s.router_w, s.router_bias, M, c.H, c.NE, c.TK, c.route_scale, w0.score, w0.idx, w0.wt, w0.plan, st);
+         }
+         const size_t mn = static_cast<size_t>(M) * c.H;
++        const bool direct_send = (T > 1 && o.nloc == 1 && send_slot && gather_sum_direct);
+         for (int i = 0; i < o.nloc; ++i)
+         {
+             const RankPart& x = s.rk[i];
+@@ -2945,13 +2962,15 @@ private:
+                 ink2::ProfScope _ps(pf, ink2::PS_MOE_FC1, st);
+                 ink2::quant_rows<F>(xm, ma.M, ma.H, nullptr, 0, ma.xq, ma.xs, ma.x_outer, st);
+                 if (M <= 8) ink2::k_fc1<F, 1><<<dim3(ms, (ma.I / 16 + ink2::CW1 - 1) / ink2::CW1), ink2::CW1 * 32, 0, st>>>(ma);
+-                else ink2::k_fc1<F, 4><<<dim3(ms, (ma.I / 16 + ink2::CW1 - 1) / ink2::CW1), ink2::CW1 * 32, 0, st>>>(ma);
++                else if (M < 1024) ink2::k_fc1<F, 4><<<dim3(ms, (ma.I / 16 + ink2::CW1 - 1) / ink2::CW1), ink2::CW1 * 32, 0, st>>>(ma);
++                else ink2::k_fc1<F, 8><<<dim3(ms, (ma.I / 16 + ink2::CW1 - 1) / ink2::CW1), ink2::CW1 * 32, 0, st>>>(ma);
+             }
+             {
+                 ink2::ProfScope _ps(pf, ink2::PS_MOE_FC2, st);
+-                ink2::quant_rows<F>(ma.act, mt * 8, ma.I, ma.plan.counts + 1, 8, ma.aq, ma.as, ma.a_outer, st);
++                ink2::quant_rows<F>(ma.act, mt * 8, ma.I, ma.plan.counts + 1, 8, ma.aq, ma.as, ma.a_outer, st, ma.plan.tile_mask);
+                 if (M <= 8) ink2::k_fc2<F, 1><<<dim3(ms, (ma.H / 16 + ink2::CW2 - 1) / ink2::CW2), ink2::CW2 * 32, 0, st>>>(ma);
+-                else ink2::k_fc2<F, 4><<<dim3(ms, (ma.H / 16 + ink2::CW2 - 1) / ink2::CW2), ink2::CW2 * 32, 0, st>>>(ma);
++                else if (M < 1024) ink2::k_fc2<F, 4><<<dim3(ms, (ma.H / 16 + ink2::CW2 - 1) / ink2::CW2), ink2::CW2 * 32, 0, st>>>(ma);
++                else ink2::k_fc2<F, 8><<<dim3(ms, (ma.H / 16 + ink2::CW2 - 1) / ink2::CW2), ink2::CW2 * 32, 0, st>>>(ma);
+             }
+             {
+                 ink2::ProfScope _ps(pf, ink2::PS_MOE_COMBINE, st);
+@@ -2960,13 +2979,14 @@ private:
+                     ink2::k_combine<<<static_cast<unsigned>((mn + 255) / 256), 256, 0, st>>>(ma);
+                     return;
+                 }
+-                ink2::k_combine_f32<<<static_cast<unsigned>((static_cast<size_t>(M) * (c.H >> 2) + 255) / 256), 256, 0, st>>>(
+-                    ma, parts + static_cast<size_t>(o.rank0 + i) * mn);
++                float* dst_p = direct_send ? send_slot() : (parts + static_cast<size_t>(o.rank0 + i) * mn);
++                ink2::k_combine_f32<<<static_cast<unsigned>((static_cast<size_t>(M) * (c.H >> 2) + 255) / 256), 256, 0, st>>>(ma, dst_p);
+             }
+         }
+         {
+             ink2::ProfScope _ps(pf, ink2::PS_FABRIC_MOE, st);
+-            if (gather_sum && o.nloc == 1) gather_sum(2 * j + 1, parts + static_cast<size_t>(o.rank0) * mn, mn, mo_dst);
++            if (direct_send) gather_sum_direct(2 * j + 1, mn, mo_dst);
++            else if (gather_sum && o.nloc == 1) gather_sum(2 * j + 1, parts + static_cast<size_t>(o.rank0) * mn, mn, mo_dst);
+             else
+             {
+                 if (gather) gather(2 * j + 1, parts, mn * 4);
+-- 
+2.55.0
+

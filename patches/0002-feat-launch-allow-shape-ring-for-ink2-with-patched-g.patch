@@ -1,0 +1,26 @@
+From 0ab93f59e70f4364c11259eb0e839d9f34e6cbb4 Mon Sep 17 00:00:00 2001
+From: Platform Q AI <noreply@platformq.ai>
+Date: Tue, 1 Dec 2026 17:16:58 +0000
+Subject: [PATCH 02/10] feat(launch): allow --shape ring for ink2 with patched
+ g6m4_ink2
+
+---
+ tools/launch/options.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tools/launch/options.py b/tools/launch/options.py
+index 9a5261e..7c1b5aa 100644
+--- a/tools/launch/options.py
++++ b/tools/launch/options.py
+@@ -626,7 +626,7 @@ def validate(o):
+     if o.get('SHAPE') not in ('mesh', 'ring'):
+         raise OptionError(f'--shape {o.get("SHAPE")}: want mesh or ring')
+     if o.get('SHAPE') == 'ring':
+-        if model.engine_profile in ('ink2', 'qw38'):
++        if model.engine_profile in ('qw38',):
+             raise OptionError(f'--shape ring: {model.name} supports --shape mesh only')
+         if tp not in ('3', '4'):
+             raise OptionError(f'--shape ring: TP=3 or 4, not {tp}')
+-- 
+2.55.0
+
