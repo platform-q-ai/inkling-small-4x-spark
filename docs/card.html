@@ -1,0 +1,73 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:1600px;height:900px;background:#0f1113;color:#eceae6;font-family:'IBM Plex Sans',sans-serif}
+.card{position:absolute;inset:40px;background:#16191c;border:1px solid #2a2e33;border-top:5px solid #ff6a3d;border-radius:6px;padding:48px 56px 0;display:flex;flex-direction:column}
+.top{display:grid;grid-template-columns:1fr 690px;gap:56px}
+.label{font-family:'IBM Plex Mono',monospace;font-size:17px;letter-spacing:.12em;color:#ff8a5f;text-transform:uppercase}
+h1{font-family:'IBM Plex Sans',sans-serif;font-weight:600;font-size:58px;line-height:1.1;margin:18px 0 18px;letter-spacing:-.015em}
+.lede{font-size:22px;line-height:1.45;color:#c3c6cb}
+.lede em{font-family:'Source Serif 4',serif;font-style:italic;color:#eceae6;font-size:24px}
+.chart{margin-top:30px}
+.chart .cap{font-size:16px;color:#9a9fa7;margin-bottom:12px}
+.row{display:grid;grid-template-columns:96px 1fr 78px;align-items:center;gap:16px;margin:9px 0;font-family:'IBM Plex Mono',monospace;font-size:18px;color:#c3c6cb}
+.track{height:14px;background:#22262b;border-radius:2px}
+.bar{height:14px;background:#ff6a3d;border-radius:2px}
+.v{text-align:right;color:#eceae6}
+.stats{display:grid;grid-template-columns:1fr 1fr;border-top:1px solid #2a2e33;align-self:start}
+.stat{padding:18px 20px 18px 0;border-bottom:1px solid #2a2e33}
+.stat:nth-child(odd){border-right:1px solid #2a2e33}
+.stat:nth-child(even){padding-left:22px}
+.k{font-size:16px;color:#9a9fa7}
+.n{font-family:'IBM Plex Mono',monospace;font-size:44px;font-weight:500;margin:4px 0 2px;letter-spacing:-.02em}
+.n.key{font-weight:700;font-size:54px;color:#ff8a5f}.n small{font-size:18px;font-weight:400;color:#c3c6cb;letter-spacing:0;margin-left:6px}
+.s{font-size:15px;color:#9a9fa7}.note{grid-column:1/-1;margin-top:16px;font-size:16px;color:#c3c6cb}
+.prec{border-top:1px solid #2a2e33;margin-top:auto;padding:22px 0 24px}.prec h2{font-size:17px;font-weight:600;margin-bottom:12px}.pg{display:grid;grid-template-columns:repeat(3,1fr);gap:10px 36px}.pi{font-size:16px;color:#9a9fa7;line-height:1.35}.pi div{font-family:'IBM Plex Mono',monospace;font-size:19px;color:#eceae6;margin-top:3px}
+.foot{display:flex;justify-content:space-between;align-items:center;border-top:1px solid #2a2e33;padding:16px 0 18px;font-family:'IBM Plex Mono',monospace;font-size:16px;color:#9a9fa7}
+.foot .brand{display:flex;align-items:center;gap:12px;color:#eceae6;font-family:'IBM Plex Sans',sans-serif;font-weight:600;font-size:18px}
+.foot img{height:30px}
+</style></head><body>
+<div class="card">
+ <div class="top">
+  <div>
+   <p class="label">Open source · MIT</p>
+   <h1>Inkling 2 Small<br>on four DGX Sparks</h1>
+   <p class="lede">Thinking Machines Lab's 48-layer sparse mixture-of-experts model, <em>optimised for 1M-context reasoning with zero precision loss</em> on top of gr8.</p>
+   <div class="chart">
+    <p class="cap">Single-stream decode, tok/s (1.8 GHz locked)</p>
+    <div class="row"><span>Code</span><div class="track"><div class="bar" style="width:65%"></div></div><span class="v">62.2</span></div>
+    <div class="row"><span>Prose</span><div class="track"><div class="bar" style="width:40%"></div></div><span class="v">38.2</span></div>
+    <div class="row"><span>Struct</span><div class="track"><div class="bar" style="width:88%"></div></div><span class="v">85.0</span></div>
+    <div class="row"><span>Count</span><div class="track"><div class="bar" style="width:100%"></div></div><span class="v">96.3</span></div>
+    <p class="cap" style="margin-top:6px">built-in 5-layer MTP drafter, up to 7 drafts</p>
+   </div>
+  </div>
+  <div class="stats">
+   <div class="stat"><p class="k">Cold prefill (32k)</p><p class="n">1,398<small>tok/s</small></p><p class="s">1,336 at 8k · 1,256 at 128k</p></div>
+   <div class="stat"><p class="k">Max context</p><p class="n key">1M<small>tokens</small></p><p class="s">1,048,576-token exact BF16 KV</p></div>
+   <div class="stat"><p class="k">Single stream, code</p><p class="n key">62.2<small>tok/s</small></p><p class="s">85.0 struct · 96.3 count · 38.2 prose</p></div>
+   <div class="stat"><p class="k">Accuracy</p><p class="n">0.0082<small>KL</small></p><p class="s">5/5 exact greedy parity vs BF16</p></div>
+   <div class="stat"><p class="k">Power draw</p><p class="n">~28<small>W</small></p><p class="s">peak per Spark (16 W decode)</p></div>
+   <div class="stat"><p class="k">GPU temperature</p><p class="n">57<small>°C</small></p><p class="s">peak across all four Sparks</p></div>
+   <p class="note">Switchless 200G RoCE ring, temperature 0, 1.8 GHz locked; benchmarks in the README.</p>
+  </div>
+ </div>
+ <div class="prec">
+  <h2>Precision</h2>
+  <div class="pg">
+   <div class="pi">Routed MoE experts<div>NVFP4 · layers 40–47 MXFP8</div></div>
+   <div class="pi">Attention, router, norms, vision<div>BF16 · native weights</div></div>
+   <div class="pi">Trunk LM head (greedy)<div>2-bit screen · BF16 top-128</div></div>
+   <div class="pi">Built-in MTP drafter<div>INT8 weights · BF16 KV</div></div>
+   <div class="pi">Cross-rank ring all-reduce<div>FP32 sum → BF16</div></div>
+   <div class="pi">KV cache &amp; prefill attention<div>BF16 · zero precision loss</div></div>
+  </div>
+ </div>
+ <div class="foot">
+  <span class="brand"><img src="pq-logo-nav.webp" onerror="this.remove()" alt="">Platform Q</span>
+  <span>platformq.ai · github.com/platform-q-ai/inkling-small-4x-spark</span>
+ </div>
+</div>
+</body></html>

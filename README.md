@@ -2,7 +2,7 @@
 
 Lossless patches on top of [kindlingai/gr8](https://github.com/kindlingai/gr8) (`v1.8.0`, MIT) that turn four NVIDIA DGX Sparks (GB10, switchless 200G RoCE ring) into a **full 1M-context (`1,048,576`) exact-BF16 reasoning server** for Thinking Machines Lab's [Inkling 2 Small](https://huggingface.co/thinkingmachines/Inkling-2-Small).
 
-![Inkling 2 Small on four DGX Sparks results](docs/inkling-small-4x-spark.svg)
+![Inkling 2 Small on four DGX Sparks results](docs/inkling-small-4x-spark.png)
 
 Designed as the long-context reasoning orchestrator counterpart to [platform-q-ai/inkling-mini-5090](https://github.com/platform-q-ai/inkling-mini-5090) (~505 tok/s single stream on one RTX 5090): keep entire repositories and long reasoning chains in **1M exact BF16 context** on the Sparks while farming out fast edits and tool execution to Mini.
 
